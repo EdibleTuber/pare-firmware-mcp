@@ -44,8 +44,9 @@ TOOL_SPECS: list[ToolSpec] = [
     ToolSpec("load", "low",
              "STATIC (reads a local file; no device, no target, no flash). "
              "Open a firmware dump by path; its identity is its sha256, never "
-             "its path. Give full paths. Pass expected_sha256 from the dump's descriptor: a "
-             "mismatch is a named refusal, not a warning (spec §1). layout_path "
+             "its path. A path may start with ~; pass it exactly as given. Pass "
+             "expected_sha256 from the dump's descriptor: a mismatch is a "
+             "named refusal, not a warning (spec §1). layout_path "
              "is an optional console capture (the raw UART or boot log, not "
              "JSON) holding the kernel's MTD table; "
              "text that is not a partition table, or is over "
