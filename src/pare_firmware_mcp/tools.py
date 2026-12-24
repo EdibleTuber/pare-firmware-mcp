@@ -80,9 +80,7 @@ def _load_compute(image_path: str, layout_path: str | None,
     data = read_json(cache)
     used_cache = data is not None and data.get("scan_version") == scan.SCAN_VERSION
     if not used_cache:
-        m, profile = scan.scan_image(sess.image_path)
-        data = {**m.to_dict(), "scan_version": scan.SCAN_VERSION,
-                "entropy_peaks": scan.entropy_peaks(profile, max_peaks=20)}
+        data = scan.scan_in_child(sess.image_path)
         evidence = evidence or _known_layout(layout_cache)
     if evidence is not None:
         m, found = layout.merge_carve_with_console(CarveMap.from_dict(data), evidence)
@@ -107,7 +105,7 @@ async def load(image_path: str, layout_path: str | None = None,
                expected_sha256: str | None = None) -> str:
     try:
         d = await asyncio.to_thread(_load_compute, image_path, layout_path, expected_sha256)
-    except (SessionError, layout.NotAPartitionTable) as exc:
+    except (SessionError, scan.ScanError, layout.NotAPartitionTable) as exc:
         return _err(str(exc))
     return _ok(f"loaded {d['size']} B image, identity {d['sha256'][:16]}…", **d)
 

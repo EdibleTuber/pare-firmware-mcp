@@ -21,7 +21,8 @@ class Config:
     # PARE_FW_STORE_MAX_BYTES: per-image scratch quota. The default is 256 MiB:
     # a 32 MB dump extracts to a comparable amount, and the bench specs'
     # `+partial` lesson is that unwatched caches fill disks. status() reports
-    # bytes held; extract() refuses with ScratchFull before crossing the cap.
+    # bytes held; extract() refuses with QuotaExceeded once an
+    # extraction passes the cap, and keeps nothing of it.
     store_max_bytes: int
 
 

@@ -4,7 +4,7 @@ quota wall. A region type with no available extractor gets a NAMED refusal,
 never a silent carve (spec §4 rule 2)."""
 from __future__ import annotations
 
-import errno, hashlib, lzma, os, shutil, stat, subprocess, sys, threading, zlib
+import errno, hashlib, lzma, os, shutil, stat, subprocess, sys, threading, time, zlib
 from pathlib import Path
 
 from pare_firmware_mcp.formats import jffs2, uimage
@@ -17,6 +17,8 @@ from pare_firmware_mcp.session import read_json, write_json
 META_DIR = "extract-records"
 EXTRACT_VERSION = 1
 _LOCK = threading.Lock()               # handlers run in threads
+EXTERNAL_TIMEOUT = 120                 # seconds
+POLL_SECONDS = 0.1                     # how often an extractor's output is measured
 _BAD_PATH = {errno.EEXIST, errno.ENOTDIR, errno.EISDIR, errno.ENAMETOOLONG}
 STDLIB_VERSION = f"python {sys.version.split()[0]}"
 JFFS2_READER = "pare-firmware-mcp own JFFS2 reader"
@@ -70,18 +72,46 @@ def resolve_format(region: dict, window: bytes) -> tuple[str, int]:
     raise NoExtractor(f"no known format at the start of partition {region['name']}")
 
 
-def _external(argv: list[str], tool: str) -> list[str]:
-    """Run an extractor. Returns what it complained about when it still
+def _used(root: Path) -> int:
+    """Bytes in the regular files under root, while another process writes them."""
+    total = 0
+    for d, _, names in os.walk(root):
+        for name in names:
+            try:
+                st = os.lstat(os.path.join(d, name))
+            except OSError:
+                continue                               # renamed or removed meanwhile
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+
+def _external(argv: list[str], tool: str, work: Path, budget: int) -> list[str]:
+    """Run an extractor that writes to work, and stop it once it has written
+    more than budget. Returns what it complained about when it still
     finished: unsquashfs exits 2 for errors that did not stop it, such as a
     device node that only root can create."""
-    try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=120,
-                           stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        raise ExtractError(f"{tool} timed out after 120 s") from None
-    if r.returncode != 0 and not (tool == "unsquashfs" and r.returncode == 2):
-        raise ExtractError(f"{tool} exit {r.returncode}: {r.stderr.strip()[-300:]}")
-    return [line for line in r.stderr.splitlines() if line.strip()] if r.returncode else []
+    deadline = time.monotonic() + EXTERNAL_TIMEOUT
+    # Leaving the with block waits for the process, so it is killed first.
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.PIPE, text=True, errors="replace") as p:
+        try:
+            while True:
+                try:
+                    _, stderr = p.communicate(timeout=POLL_SECONDS)
+                    break
+                except subprocess.TimeoutExpired:
+                    if _used(work) > budget:
+                        raise _quota(budget) from None
+                    if time.monotonic() > deadline:
+                        raise ExtractError(
+                            f"{tool} timed out after {EXTERNAL_TIMEOUT} s") from None
+        except BaseException:
+            p.kill()
+            raise
+    if p.returncode != 0 and not (tool == "unsquashfs" and p.returncode == 2):
+        raise ExtractError(f"{tool} exit {p.returncode}: {stderr.strip()[-300:]}")
+    return [line for line in stderr.splitlines() if line.strip()] if p.returncode else []
 
 
 def _tool(caps: list[ToolInfo], name: str, what: str) -> ToolInfo:
@@ -219,8 +249,8 @@ def _extract(sess, region: dict, caps: list[ToolInfo], store_max_bytes: int) -> 
     else:
         raise NoExtractor(f"no extractor for region type {name!r}")
 
-    # Checked before anything is written. An external tool's output size is not
-    # known until it has run, so that path is checked again afterwards.
+    # Checked before anything is written. An external tool's output is measured
+    # while it runs and again afterwards.
     if sum(len(b) for _, b in outputs) > budget or (argv_for and len(window) > budget):
         raise _quota(budget)
     try:
@@ -239,7 +269,7 @@ def _extract(sess, region: dict, caps: list[ToolInfo], store_max_bytes: int) -> 
             src = partial_root / f"{rid}.window"
             src.write_bytes(window)
             findings += [line.replace(f"{work}/", "")
-                         for line in _external(argv_for(src), extractor) or []]
+                         for line in _external(argv_for(src), extractor, work, budget) or []]
             _open_up(work)
         files_out = _listing(work)
         total = sum(f["size"] for f in files_out)

@@ -10,7 +10,8 @@ def test_gzip_hit_requires_stream_plausibility_not_just_1f8b():
     real = gzip.compress(b"hello" * 100)
     assert magic.check_gzip(real, 0) is True
     assert magic.gzip_extent(real + b"tail", 0) == len(real)
-    assert magic.gzip_extent(real[:-4], 0) is None      # short trailer
+    assert magic.gzip_extent(real[:-4], 0) == "truncated"      # short trailer
+    assert magic.check_gzip(real[:-4], 0) is False
 
 
 def test_zlib_header_rule():

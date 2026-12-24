@@ -18,9 +18,9 @@ MAGICS = {
 }
 
 
-def gzip_extent(data: bytes, offset: int) -> int | None:
-    """Length of the gzip member at offset, or None if it does not decode to
-    its end (the CRC32 trailer is checked by zlib)."""
+def gzip_extent(data: bytes, offset: int) -> int | None | str:
+    """Length of the gzip member at offset (the CRC32 trailer is checked by
+    zlib), None if it does not decode, or "truncated" if the data ends first."""
     if data[offset:offset + 3] != MAGICS["gzip"]:
         return None
     d = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -35,14 +35,14 @@ def gzip_extent(data: bytes, offset: int) -> int | None:
             if not buf:
                 buf = data[fed:fed + (1 << 16)]
                 if not buf:
-                    return None
+                    return "truncated"
                 fed += len(buf)
     except zlib.error:
         return None
 
 
 def check_gzip(data: bytes, offset: int) -> bool:
-    return gzip_extent(data, offset) is not None
+    return isinstance(gzip_extent(data, offset), int)
 
 
 def seven_zip_extent(data: bytes, offset: int) -> int | None:

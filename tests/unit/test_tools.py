@@ -42,12 +42,12 @@ async def test_load_refuses_sha256_mismatch_by_name(store, image):
 
 async def test_second_load_uses_the_cache_not_the_scanner(store, image, monkeypatch):
     calls = 0
-    real = tools.scan.scan_image
+    real = tools.scan.scan_in_child
     def counting(p):
         nonlocal calls
         calls += 1
         return real(p)
-    monkeypatch.setattr(tools.scan, "scan_image", counting)
+    monkeypatch.setattr(tools.scan, "scan_in_child", counting)
     await tools.load(str(image))
     assert calls == 1
     await tools.load(str(image))

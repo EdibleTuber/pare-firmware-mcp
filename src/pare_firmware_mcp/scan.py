@@ -6,13 +6,22 @@ driver is added in Task 7.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
+import resource
+import subprocess
+import sys
 from collections import Counter
+from pathlib import Path
+
+from pare_firmware_mcp import limits
+from pare_firmware_mcp.carve import CarveMap, Region, make_region
+from pare_firmware_mcp.formats import jffs2, lzmaalone, magic, squashfs, uimage
 
 # Raise this whenever scan_bytes can give a different map for the same bytes:
 # maps cached by an older version are then rebuilt.
-SCAN_VERSION = 1
+SCAN_VERSION = 2
 ERASE_RUN_MIN = 0x10000      # the spike-confirmed erase size on this target
 _NOT_FF = re.compile(rb"[^\xff]")
 
@@ -51,13 +60,20 @@ def entropy_peaks(profile: list[dict], *, threshold: float = 7.5,
     return peaks[:max_peaks]
 
 
-from pathlib import Path
+class ScanError(Exception):
+    pass
 
-from pare_firmware_mcp.carve import CarveMap, Region, make_region
-from pare_firmware_mcp.formats import jffs2, lzmaalone, magic, squashfs, uimage
+
+def _truncated(name: str, size: int, what: str, kind: str = "container") -> dict:
+    """A structure the image ends inside. Its contents were not verified, so
+    only its header is claimed."""
+    return dict(size=size, kind=kind, name=f"{name}-truncated", confidence="low",
+                evidence=[f"{what} runs past the image end (truncated)"])
 
 
 def _uimage(data: bytes, off: int) -> dict | None:
+    if len(data) - off < uimage.HDR_LEN:
+        return _truncated("uimage", len(data) - off, "uImage header", "header")
     h = uimage.parse(data, off)
     if h is None:
         return None
@@ -80,6 +96,8 @@ def _uimage(data: bytes, off: int) -> dict | None:
 
 def _lzma(data: bytes, off: int) -> dict | None:
     info = lzmaalone.parse(data, off)
+    if info == "truncated":
+        return _truncated("lzma-alone", 13, "LZMA-alone stream")
     if not isinstance(info, lzmaalone.AloneInfo):
         return None
     return dict(size=info.consumed, kind="container", name="lzma-alone",
@@ -93,15 +111,21 @@ def _gzip(data: bytes, off: int) -> dict | None:
     size = magic.gzip_extent(data, off)
     if size is None:
         return None
+    if size == "truncated":
+        return _truncated("gzip", 10, "gzip member")
     return dict(size=size, kind="container", name="gzip", confidence="high",
                 evidence=[f"gzip member of {size} B decodes to its trailer"])
 
 
 def _7z(data: bytes, off: int) -> dict | None:
+    if len(data) - off < 32:
+        return _truncated("7z", len(data) - off, "7z start header")
     size = magic.seven_zip_extent(data, off)
     if size is None:
         return dict(size=6, kind="container", name="7z", confidence="low",
                     evidence=["7z magic; start header CRC mismatch"])
+    if off + size > len(data):
+        return _truncated("7z", 32, f"7z archive of {size} B")
     return dict(size=size, kind="container", name="7z", confidence="inferred",
                 evidence=[f"7z start header CRC ok; archive is {size} B"])
 
@@ -173,3 +197,32 @@ def scan_bytes(data: bytes) -> CarveMap:
 def scan_image(path: Path) -> tuple[CarveMap, list[dict]]:
     data = Path(path).read_bytes()
     return scan_bytes(data), entropy_profile(data)
+
+
+def scan_in_child(path: Path) -> dict:
+    """scan_image in a child process, as a dict ready to cache. A crafted image
+    can make the probes decompress or CRC the same bytes many thousands of
+    times, so the scan has a time and a memory limit."""
+    try:
+        r = subprocess.run([sys.executable, "-I", "-m", "pare_firmware_mcp.scan"],
+                           input=json.dumps({"path": str(path), "memory": limits.SCAN_MEMORY}),
+                           capture_output=True, text=True, timeout=limits.SCAN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise ScanError(f"scan of {path} did not finish in {limits.SCAN_TIMEOUT} s: "
+                        "no map was made") from None
+    if r.returncode != 0:
+        raise ScanError(f"scan failed (exit {r.returncode}), no map was made: "
+                        f"{r.stderr.strip()[-300:]}")
+    return {**json.loads(r.stdout), "scan_version": SCAN_VERSION}
+
+
+if __name__ == "__main__":
+    request = json.load(sys.stdin)
+    resource.setrlimit(resource.RLIMIT_AS, (request["memory"],) * 2)
+    try:
+        carve_map, profile = scan_image(Path(request["path"]))
+        result = {**carve_map.to_dict(),
+                  "entropy_peaks": entropy_peaks(profile, max_peaks=20)}
+    except MemoryError:
+        sys.exit(f"needs more than {request['memory'] >> 20} MiB of memory")
+    json.dump(result, sys.stdout)

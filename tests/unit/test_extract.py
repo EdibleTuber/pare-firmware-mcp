@@ -95,7 +95,7 @@ def test_status_lists_what_was_extracted(loaded):
 
 def test_squashfs_command_names_the_image(loaded, monkeypatch):
     seen = []
-    monkeypatch.setattr(extract, "_external", lambda argv, tool: seen.append(argv))
+    monkeypatch.setattr(extract, "_external", lambda argv, tool, work, budget: seen.append(argv))
     monkeypatch.setattr(tools.probe, "probe", lambda: [
         tools.probe.ToolInfo("unsquashfs", "/x/unsquashfs", "4.6.1", None)])
     r = _region(loaded, "squashfs")

@@ -34,10 +34,6 @@ class Sha256Mismatch(SessionError):
     pass
 
 
-class ScratchFull(SessionError):
-    pass
-
-
 def write_json(path: Path, value) -> None:
     """Replace path in one step, so an interrupted write leaves the old file."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")

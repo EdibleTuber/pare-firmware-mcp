@@ -4,12 +4,17 @@ import asyncio
 import gzip
 import json
 import os
+import random
 import shutil
+import struct
 import subprocess
+import sys
+import time
+import zlib
 
 import pytest
 
-from pare_firmware_mcp import layout, scan, session, tools
+from pare_firmware_mcp import layout, limits, scan, session, tools
 from pare_firmware_mcp.formats import jffs2
 from tests.fixtures import synth
 
@@ -271,3 +276,78 @@ def test_findings_are_bounded(load):
     bad = b"".join(synth.dirent(".", 9, i) for i in range(10, 310))
     res = extract(load(CLEAN + one_file("ok", b"x") + bad), "jffs2")
     assert len(res["findings"]) == 200 and res["findings_remaining"] > 0
+
+
+# Found by the opencode reviewer, 2026-12-24.
+
+def cut(data, keep):
+    return b"\x00" * 64 + data[:keep]
+
+
+NOISE = bytes(random.Random(3).randbytes(20000))
+
+
+@pytest.mark.parametrize("name, data", [
+    ("lzma-alone-truncated", cut(synth._lzma_alone(NOISE), 9000)),
+    ("gzip-truncated", cut(gzip.compress(NOISE), 9000)),
+    ("gzip-truncated", cut(gzip.compress(NOISE), 20020)),              # inside the trailer
+    ("uimage-truncated", cut(synth._uimage("K", b"x" * 100, wrong_crc=False), 40)),
+    ("7z-truncated", cut(synth._7z_empty(), 20)),
+])
+def test_structure_cut_off_by_the_image_end_is_named(name, data):
+    hits = [r for r in scan.scan_bytes(data).regions if r.offset == 64]
+    assert [(r.name, r.confidence) for r in hits] == [(name, "low")]
+    assert "runs past the image end" in hits[0].evidence[0]
+
+
+def test_7z_archive_longer_than_the_image_is_named_truncated():
+    start = struct.pack("<QQI", 5000, 100, 0)
+    archive = b"7z\xbc\xaf\x27\x1c\x00\x04" + struct.pack("<I", zlib.crc32(start)) + start
+    r, = scan.scan_bytes(archive + b"\x01" * 200).regions
+    assert (r.name, r.confidence) == ("7z-truncated", "low")
+
+
+def test_truncated_container_is_a_named_refusal_on_extract(load):
+    out = load(cut(gzip.compress(NOISE), 9000))
+    assert "no extractor" in extract(out, "gzip-truncated")["error"]
+
+
+def test_scan_that_runs_too_long_is_refused_by_name(load, monkeypatch):
+    # Every header here claims, and its CRC confirms, data to the image end.
+    n = 200_000
+    body = synth._uimage("K", b"", wrong_crc=False)
+    hdr = bytearray(body[:64])
+    struct.pack_into(">I", hdr, 12, 64 * (n // 2))
+    struct.pack_into(">I", hdr, 4, 0)
+    struct.pack_into(">I", hdr, 4, zlib.crc32(hdr))
+    monkeypatch.setattr(limits, "SCAN_TIMEOUT", 2)
+    started = time.monotonic()
+    out = load(bytes(hdr) * n)
+    assert "did not finish in 2 s" in out["error"]
+    assert time.monotonic() - started < 10
+
+
+def test_scan_that_needs_too_much_memory_is_refused_by_name(load, monkeypatch):
+    monkeypatch.setattr(limits, "SCAN_MEMORY", 64 << 20)
+    assert "scan failed" in load(b"\x00" * (80 << 20))["error"]
+
+
+def test_external_extractor_is_stopped_when_it_passes_the_quota(load, tmp_path, monkeypatch):
+    # Stands in for unsquashfs: 1 MiB files at argv[3] (-dest) for about a minute.
+    tool = tmp_path / "unsquashfs"
+    tool.write_text(f"""#!{sys.executable}
+import os, sys, time
+os.makedirs(sys.argv[3])
+for i in range(3000):
+    open(os.path.join(sys.argv[3], str(i)), "wb").write(bytes(1 << 20))
+    time.sleep(0.02)
+""")
+    tool.chmod(0o700)
+    monkeypatch.setattr(tools.probe, "probe", lambda: [
+        tools.probe.ToolInfo("unsquashfs", str(tool), "4.6.1", None)])
+    monkeypatch.setattr(tools.STORE, "max_bytes", 8 << 20)
+    out = load(synth.squashfs_block())
+    started = time.monotonic()
+    assert "quota" in extract(out, "squashfs")["error"]
+    assert time.monotonic() - started < 20
+    assert not (store(out) / "partial").exists()
