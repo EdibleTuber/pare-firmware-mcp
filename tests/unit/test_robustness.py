@@ -1,0 +1,273 @@
+"""Damaged, hostile and stale input. Each case gave a wrong or silent answer in
+the first build (code review, 2026-12-23)."""
+import asyncio
+import gzip
+import json
+import os
+import shutil
+import subprocess
+
+import pytest
+
+from pare_firmware_mcp import layout, scan, session, tools
+from pare_firmware_mcp.formats import jffs2
+from tests.fixtures import synth
+
+CLEAN = synth.jffs2_node(jffs2.TYPE_CLEANMARKER, 12)
+
+
+def run(coro):
+    return json.loads(asyncio.run(coro))
+
+
+@pytest.fixture
+def load(tmp_path):
+    """load(data, table=None): a fresh store per test, one image file."""
+    tools.STORE = session.SessionStore(tmp_path / "store", max_bytes=64 << 20)
+    tools.SESSIONS = {}
+
+    def _load(data, table=None):
+        (tmp_path / "image").write_bytes(data)
+        if table is None:
+            return run(tools.load(str(tmp_path / "image")))
+        (tmp_path / "log").write_text(table)
+        return run(tools.load(str(tmp_path / "image"), layout_path=str(tmp_path / "log")))
+    return _load
+
+
+def region(out, name):
+    return next(r["region_id"] for r in out["regions"] if r["name"] == name)
+
+
+def store(out):
+    return tools.SESSIONS[out["session"]].store_dir
+
+
+def extract(out, name):
+    return run(tools.extract(out["session"], region(out, name)))
+
+
+def paths(res):
+    return [f["path"] for f in res["tree"]]
+
+
+def fs(*nodes, size=0x10000):
+    body = CLEAN + b"".join(nodes)
+    return body + b"\xff" * (size - len(body))
+
+
+def one_file(name, content, ino=2):
+    # Entry versions are unique within a directory, so use the inode number.
+    return synth.dirent(name, ino, ino) + synth.inode(ino, 1, content)
+
+
+def table(*rows, dev="nor", declared=None):
+    head = f'Creating {declared or len(rows)} MTD partitions on "{dev}":\n'
+    return head + "".join(f'0x{a:012x}-0x{b:012x} : "{n}"\n' for a, b, n in rows)
+
+
+# --- JFFS2 -------------------------------------------------------------------
+
+def test_a_damaged_node_does_not_end_the_filesystem():
+    data = fs(one_file("a", b"A") + b"\x85\x19\x02\xe0garbage!") + fs(one_file("b", b"B", 3))
+    files, findings = jffs2.read_files(data, 0, len(data))
+    assert dict(files) == {"/a": b"A", "/b": b"B"}
+    # The erased bytes after the damage are not part of the range.
+    assert findings == ["0x80-0x8c: not JFFS2 nodes, skipped"]
+
+
+def test_a_bad_header_length_is_not_trusted():
+    bad = bytearray(synth.jffs2_node(jffs2.TYPE_INODE, 68))
+    bad[4:8] = (0x8000).to_bytes(4, "little")       # would jump over the next file
+    data = fs(bytes(bad) + one_file("b", b"B"))
+    files, findings = jffs2.read_files(data, 0, len(data))
+    assert dict(files) == {"/b": b"B"}
+    assert any("hdr_crc mismatch" in f for f in findings)
+
+
+@pytest.mark.parametrize("bad, words", ids=["inode", "dirent", "dot", "slash", "dotdot"], argvalues=[
+    (synth.jffs2_node(jffs2.TYPE_INODE, 12), "too short"),
+    (synth.jffs2_node(jffs2.TYPE_DIRENT, 12), "too short"),
+    (synth.dirent(".", 9, 1), "unusable name"),
+    (synth.dirent("a/b", 9, 1), "unusable name"),
+    (synth.dirent("..", 9, 1, dtype=4), "unusable name"),
+])
+def test_one_bad_entry_does_not_block_the_good_files(load, bad, words):
+    res = extract(load(CLEAN + one_file("ok", b"x") + bad), "jffs2")
+    assert paths(res) == ["ok"]
+    assert any(words in f for f in res["findings"])
+
+
+def test_rtime_data_is_decoded():
+    # Data nodes written by mkfs.jffs2 with zlib and lzo disabled.
+    assert jffs2.rtime(bytes.fromhex("4113"), 20) == b"A" * 20
+    raw = bytes.fromhex("610062006321582461055831")
+    text = (b"abc" * 12 + b"Xabcabc") * 3
+    assert jffs2.rtime(raw, len(text)) == text
+    with pytest.raises(ValueError):
+        jffs2.rtime(raw[:5], len(text))
+
+
+def test_declared_sizes_are_checked_against_the_budget_before_allocating(load):
+    import tracemalloc
+    nodes = [n for i in range(2, 10) for n in
+             (synth.dirent(f"f{i}", i, i), synth.inode(i, 1, b"", isize=32 << 20))]
+    out = load(fs(*nodes, size=0x1000))
+    tools.STORE.max_bytes = 1 << 20
+    tracemalloc.start()
+    res = extract(out, "jffs2")
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert "scratch quota" in res["error"]
+    assert peak < 16 << 20
+
+
+def test_two_filesystems_in_one_scanned_region_are_not_mixed(load):
+    a = fs(one_file("a.cfg", b"AAAA"))
+    b = fs(one_file("b.cfg", b"BB"))                 # same inode number and version
+    res = extract(load(a + b), "jffs2")
+    assert "more than one filesystem" in res["error"] and "layout_path" in res["error"]
+    out = load(a + b, table((0, 0x10000, "Data1"), (0x10000, 0x20000, "Data2")))
+    res = extract(out, "jffs2")
+    assert "Data1" in res["error"] and "Data2" in res["error"]
+    assert paths(extract(out, "Data1")) == ["a.cfg"]
+    assert paths(extract(out, "Data2")) == ["b.cfg"]
+
+
+def test_an_inferred_filesystem_boundary_is_stated(load):
+    res = extract(load(fs(one_file("a", b"A"))), "jffs2")
+    assert any("inferred" in f and "layout_path" in f for f in res["findings"])
+
+
+# --- extraction --------------------------------------------------------------
+
+def test_a_moved_partition_is_extracted_again(load):
+    data = fs(one_file("one", b"1")) + fs(one_file("two", b"2"))
+    assert paths(extract(load(data, table((0, 0x10000, "Data1"))), "Data1")) == ["one"]
+    res = extract(load(data, table((0x10000, 0x20000, "Data1"))), "Data1")
+    assert res["reused"] is False and paths(res) == ["two"]
+
+
+def test_leftovers_of_a_killed_extraction_are_not_reported(load):
+    out = load(synth.build_image())
+    d = store(out) / "extracted" / region(out, "lzma-alone")
+    d.mkdir(parents=True)
+    (d / "stale").write_text("x")
+    assert paths(extract(out, "lzma-alone")) == ["payload.bin"]
+
+
+def test_a_firmware_file_named_like_our_metadata_survives(load):
+    out = load(CLEAN + one_file("extract.json", b"mine") + one_file("q", b"y", 3))
+    assert paths(extract(out, "jffs2")) == ["extract.json", "q"]
+    hits = run(tools.grep(out["session"], "mine"))["hits"]
+    assert [h["file"].split("/")[1] for h in hits] == ["extract.json"]
+
+
+def test_damaged_uimage_is_refused_or_flagged(load):
+    good = synth._uimage("K", b"\x11" * 4096, wrong_crc=False)
+    bad = bytearray(good)
+    bad[40] ^= 1
+    assert "header CRC" in extract(load(bytes(bad)), "uimage")["error"]
+    cut = extract(load(good[:2000]), "uimage")
+    assert any("truncated" in f for f in cut["findings"])
+    wrong = extract(load(synth._uimage("K", b"\x11" * 4096, wrong_crc=True)), "uimage")
+    assert any("data CRC" in f for f in wrong["findings"])
+
+
+@pytest.mark.skipif(not (shutil.which("mksquashfs") and shutil.which("unsquashfs"))
+                    or os.geteuid() == 0, reason="needs squashfs-tools and a normal user")
+def test_a_rootfs_with_a_device_node_extracts(load, tmp_path):
+    root = tmp_path / "root"
+    (root / "locked").mkdir(parents=True)
+    (root / "file").write_text("hi")
+    subprocess.run(["mksquashfs", root, tmp_path / "fs", "-quiet", "-no-progress",
+                    "-p", "console c 622 0 0 5 1", "-p", "secret f 000 0 0 echo s",
+                    "-p", "locked d 555 0 0"], check=True, capture_output=True)
+    out = load((tmp_path / "fs").read_bytes())
+    res = extract(out, "squashfs")
+    assert "squashfs-root/file" in paths(res)
+    assert any("console" in f for f in res["findings"])
+    assert not any(str(tmp_path) in f for f in res["findings"])
+
+
+def test_symlinks_are_not_charged_at_their_targets_size(load):
+    out = load(synth.build_image())
+    sess = tools.SESSIONS[out["session"]]
+    d = sess.store_dir / "extracted" / "x"
+    d.mkdir(parents=True)
+    before = sess.scratch_bytes()
+    (d / "busybox").write_bytes(b"x" * 10000)
+    for i in range(50):
+        (d / f"l{i}").symlink_to("busybox")
+    assert sess.scratch_bytes() - before == 10000
+
+
+# --- caches ------------------------------------------------------------------
+
+def test_a_cut_off_cache_is_rebuilt(load):
+    data = synth.build_image()
+    first = load(data, table((0, 0x10000, "Boot")))
+    for name in ("carve.json", "layout.json"):
+        p = store(first) / name
+        p.write_text(p.read_text()[:50])
+    assert "error" in run(tools.regions(first["session"]))      # named, not a traceback
+    assert load(data)["map_source"] == "scan"
+
+
+def test_a_new_scanner_version_rescans_and_keeps_the_layout(load, monkeypatch):
+    data = synth.build_image()
+    first = load(data, table((0, 0x10000, "Boot")))
+    monkeypatch.setattr(scan, "SCAN_VERSION", scan.SCAN_VERSION + 1)
+    again = load(data)
+    assert again["map_source"] == "scan"
+    assert again["regions"] == first["regions"]
+    assert load(data)["map_source"] == "cache"
+
+
+def test_a_cut_off_session_file_is_a_named_refusal(load):
+    out = load(b"\xff" * 4096)
+    (store(out) / "session.json").write_text("{")
+    tools.SESSIONS.clear()
+    assert "load the image again" in run(tools.status(out["session"]))["error"]
+
+
+# --- console log -------------------------------------------------------------
+
+def test_a_header_without_rows_keeps_the_earlier_table():
+    ev = layout.parse_console_layout(table((0, 0x1000, "A"), (0x1000, 0x2000, "B"))
+                                     + 'Creating 2 MTD partitions on "nor":\n')
+    assert [p.name for p in ev.partitions] == ["A", "B"]
+
+
+def test_two_flash_devices_are_told_apart_by_the_image_size():
+    text = table((0, 0x1000, "A"), dev="nor") + table((0, 0x8000, "N"), dev="nand")
+    ev = layout.parse_console_layout(text, image_size=0x1000)
+    assert ev.device == "nor" and [p.name for p in ev.partitions] == ["A"]
+    with pytest.raises(layout.NotAPartitionTable, match="nor.*nand"):
+        layout.parse_console_layout(text, image_size=0x5000)
+
+
+# --- bounded answers ---------------------------------------------------------
+
+def test_tree_says_what_lies_below_the_depth_limit(load):
+    out = load(synth.build_image())
+    d = store(out) / "extracted/r/a/b/c"
+    d.mkdir(parents=True)
+    (d / "deep").write_text("x")
+    t = run(tools.tree(out["session"]))
+    assert t["depth_applied"] == 4 and t["below_depth"] == 1
+    t = run(tools.tree(out["session"], depth=5))
+    assert t["below_depth"] == 0 and t["entries"][-1]["path"] == "r/a/b/c/deep"
+
+
+def test_gap_lists_are_bounded(load):
+    out = load(b"".join(gzip.compress(bytes([i % 256, i // 256])) + b"zz" for i in range(400)))
+    assert len(out["coverage"]["gaps"]) == 200 and out["coverage"]["gaps_remaining"] == 200
+    cov = run(tools.regions(out["session"], max_regions=1))["coverage"]
+    assert len(cov["gaps"]) == 1 and cov["gaps_remaining"] == 399
+
+
+def test_findings_are_bounded(load):
+    bad = b"".join(synth.dirent(".", 9, i) for i in range(10, 310))
+    res = extract(load(CLEAN + one_file("ok", b"x") + bad), "jffs2")
+    assert len(res["findings"]) == 200 and res["findings_remaining"] > 0

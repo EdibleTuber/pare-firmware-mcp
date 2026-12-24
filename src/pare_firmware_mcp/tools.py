@@ -17,7 +17,9 @@ from pathlib import Path
 from pare_firmware_mcp import extract as extract_mod
 from pare_firmware_mcp import layout, limits, probe, query, scan
 from pare_firmware_mcp.carve import CarveMap
-from pare_firmware_mcp.session import ImageSession, SessionError, SessionStore
+from pare_firmware_mcp.session import (
+    ImageSession, SessionError, SessionStore, read_json, write_json,
+)
 
 STORE = SessionStore.from_config()
 SESSIONS: dict[str, ImageSession] = {}
@@ -34,42 +36,71 @@ def _err(message: str) -> str:
     return json.dumps({"summary": message, "error": message})
 
 
-def _read_layout(layout_path: str) -> layout.LayoutEvidence:
-    p = Path(layout_path)
+def _read_layout(layout_path: str, image_path: str) -> layout.LayoutEvidence:
+    p, image = Path(layout_path), Path(image_path)
     if not p.is_file():
         raise SessionError(f"no such layout file: {p}")
     with p.open("rb") as f:
         text = f.read(MAX_LAYOUT_BYTES).decode("utf-8", "replace")
-    return layout.parse_console_layout(text)
+    return layout.parse_console_layout(text, image.stat().st_size if image.is_file() else None)
+
+
+def _known_layout(path: Path) -> layout.LayoutEvidence | None:
+    d = read_json(path)
+    if d is None:
+        return None
+    return layout.LayoutEvidence(
+        tuple(layout.ConsolePartition(**p) for p in d["partitions"]),
+        d["declared_count"], d["source"], d["device"])
+
+
+def _capped(d: dict, key: str, cap: int) -> dict:
+    """d with its list at key cut to cap, and key_remaining saying by how much."""
+    return {**d, key: d[key][:cap], f"{key}_remaining": max(0, len(d[key]) - cap)}
+
+
+def _coverage(data: dict, cap: int) -> dict:
+    return _capped(_capped(data["coverage"], "gaps", cap), "overlaps", cap)
+
+
+def _map(sess: ImageSession) -> dict:
+    data = read_json(sess.store_dir / CACHE_NAME)
+    if data is None:
+        raise SessionError("no usable carve map for this session: call load first")
+    return data
 
 
 def _load_compute(image_path: str, layout_path: str | None,
                   expected_sha256: str | None) -> dict:
-    evidence = _read_layout(layout_path) if layout_path else None
+    evidence = _read_layout(layout_path, image_path) if layout_path else None
     sess = STORE.open(image_path, expected_sha256=expected_sha256)
     SESSIONS[sess.session_id] = sess
     cache = sess.store_dir / CACHE_NAME
     layout_cache = sess.store_dir / LAYOUT_NAME
-    used_cache = cache.is_file()
-    if used_cache:
-        data = json.loads(cache.read_text())
-    else:
+    data = read_json(cache)
+    used_cache = data is not None and data.get("scan_version") == scan.SCAN_VERSION
+    if not used_cache:
         m, profile = scan.scan_image(sess.image_path)
-        data = m.to_dict()
-        data["entropy_peaks"] = scan.entropy_peaks(profile, max_peaks=20)
+        data = {**m.to_dict(), "scan_version": scan.SCAN_VERSION,
+                "entropy_peaks": scan.entropy_peaks(profile, max_peaks=20)}
+        evidence = evidence or _known_layout(layout_cache)
     if evidence is not None:
         m, found = layout.merge_carve_with_console(CarveMap.from_dict(data), evidence)
         data.update(m.to_dict())
-        layout_cache.write_text(json.dumps({**asdict(evidence), "disagreements": found}))
+        write_json(layout_cache, {**asdict(evidence), "disagreements": found})
     if evidence is not None or not used_cache:
-        cache.write_text(json.dumps(data))
-    known = json.loads(layout_cache.read_text()) if layout_cache.is_file() else None
-    return {"session": sess.session_id, "sha256": sess.sha256, "size": sess.size,
-            "image_path": str(sess.image_path), "regions": data["regions"],
-            "coverage": data["coverage"], "entropy_peaks": data["entropy_peaks"],
-            "layout": known, "disagreements": known["disagreements"] if known else [],
-            "map_source": "cache" if used_cache else "scan",
-            "scratch_bytes": sess.scratch_bytes()}
+        write_json(cache, data)
+    known = read_json(layout_cache)
+    found = known.pop("disagreements") if known else []
+    cap = limits.DEFAULT_MAX_REGIONS
+    out = {"session": sess.session_id, "sha256": sess.sha256, "size": sess.size,
+           "image_path": str(sess.image_path), "regions": data["regions"][:cap],
+           "limit_applied": cap, "remaining": max(0, len(data["regions"]) - cap),
+           "coverage": _coverage(data, cap), "entropy_peaks": data["entropy_peaks"],
+           "layout": _capped(known, "partitions", cap) if known else None,
+           "disagreements": found, "map_source": "cache" if used_cache else "scan",
+           "scratch_bytes": sess.scratch_bytes()}
+    return _capped(out, "disagreements", cap)
 
 
 async def load(image_path: str, layout_path: str | None = None,
@@ -78,11 +109,7 @@ async def load(image_path: str, layout_path: str | None = None,
         d = await asyncio.to_thread(_load_compute, image_path, layout_path, expected_sha256)
     except (SessionError, layout.NotAPartitionTable) as exc:
         return _err(str(exc))
-    capped = d["regions"][:limits.DEFAULT_MAX_REGIONS]
-    return _ok(f"loaded {d['size']} B image, identity {d['sha256'][:16]}…",
-               **{**d, "regions": capped,
-                  "limit_applied": limits.DEFAULT_MAX_REGIONS,
-                  "remaining": len(d["regions"]) - len(capped)})
+    return _ok(f"loaded {d['size']} B image, identity {d['sha256'][:16]}…", **d)
 
 
 def _session(session_id: str) -> ImageSession:
@@ -94,20 +121,20 @@ def _session(session_id: str) -> ImageSession:
 
 def _status_compute(session_id: str) -> dict:
     sess = _session(session_id)
-    cache = sess.store_dir / CACHE_NAME
-    d = json.loads(cache.read_text()) if cache.is_file() else None
-    return {"session": sess.session_id, "sha256": sess.sha256,
-            "map_cached": d is not None,
-            "region_count": len(d["regions"]) if d else 0,
-            "coverage": d["coverage"] if d else None,
-            "scratch_bytes": sess.scratch_bytes(),
-            "scratch_limit": STORE.max_bytes,
-            "extracted": [{"region_id": m["region_id"], "extractor": m["extractor"],
-                           "extractor_version": m["extractor_version"],
-                           "total_bytes": m["total_bytes"], "path": m["region_id"]}
-                          for m in map(json.loads, (p.read_text() for p in sorted(
-                              sess.store_dir.glob("extracted/*/extract.json"))))],
-            "capabilities": [vars(t) for t in probe.probe()]}
+    d = read_json(sess.store_dir / CACHE_NAME)
+    records = [m for p in sorted(sess.store_dir.glob(f"{extract_mod.META_DIR}/*.json"))
+               if (m := read_json(p)) is not None]
+    cap = limits.DEFAULT_MAX_REGIONS
+    return _capped({
+        "session": sess.session_id, "sha256": sess.sha256, "map_cached": d is not None,
+        "region_count": len(d["regions"]) if d else 0,
+        "coverage": _coverage(d, cap) if d else None,
+        "scratch_bytes": sess.scratch_bytes(), "scratch_limit": STORE.max_bytes,
+        "extracted": [{"region_id": m["region_id"], "extractor": m["extractor"],
+                       "extractor_version": m["extractor_version"],
+                       "total_bytes": m["total_bytes"], "path": m["region_id"]}
+                      for m in records],
+        "capabilities": [vars(t) for t in probe.probe()]}, "extracted", cap)
 
 
 async def status(session: str) -> str:
@@ -123,30 +150,19 @@ async def regions(session: str, region_id: str | None = None,
                   max_regions: int | None = None) -> str:
     try:
         sess = _session(session)
+        if region_id is not None:
+            return _ok("one region", region=_region(sess, region_id))
+        d = _map(sess)
     except SessionError as exc:
         return _err(str(exc))
-    cache = sess.store_dir / CACHE_NAME
-    if not cache.is_file():
-        return _err("no carve map for this session yet: call load first")
-    d = json.loads(cache.read_text())
-    rs = d["regions"]
-    if region_id is not None:
-        hit = [r for r in rs if r["region_id"] == region_id]
-        if not hit:
-            return _err(f"no region {region_id!r}")
-        return _ok("one region", region=hit[0])
-    if kind is not None:
-        rs = [r for r in rs if r["kind"] == kind]
-    cap = max(1, min(max_regions or limits.DEFAULT_MAX_REGIONS, limits.MAX_REGIONS))
+    rs = [r for r in d["regions"] if kind is None or r["kind"] == kind]
+    cap = query.clamp(max_regions, limits.DEFAULT_MAX_REGIONS, limits.MAX_REGIONS)
     return _ok(f"{len(rs)} regions", regions=rs[:cap], limit_applied=cap,
-               remaining=max(0, len(rs) - cap), coverage=d["coverage"])
+               remaining=max(0, len(rs) - cap), coverage=_coverage(d, cap))
 
 
 def _region(sess: ImageSession, region_id: str) -> dict:
-    cache = sess.store_dir / CACHE_NAME
-    if not cache.is_file():
-        raise SessionError("no carve map for this session yet: call load first")
-    for r in json.loads(cache.read_text())["regions"]:
+    for r in _map(sess)["regions"]:
         if r["region_id"] == region_id:
             return r
     raise SessionError(f"no region {region_id!r} in this session's map")
@@ -155,6 +171,15 @@ def _region(sess: ImageSession, region_id: str) -> dict:
 def _extract_compute(session_id: str, region_id: str) -> dict:
     sess = _session(session_id)
     region = _region(sess, region_id)
+    if region["name"] in ("jffs2", "jffs2-node") and region["kind"] != "partition":
+        start, end = region["offset"], region["offset"] + region["size"]
+        inside = [p for p in _map(sess)["regions"] if p["kind"] == "partition"
+                  and p["offset"] < end and p["offset"] + p["size"] > start]
+        if any(start < edge < end for p in inside
+               for edge in (p["offset"], p["offset"] + p["size"])):
+            names = ", ".join(f"{p['name']} ({p['region_id']})" for p in inside[:20])
+            raise SessionError(f"region {region_id} crosses a partition boundary and may hold "
+                               f"more than one filesystem: extract {names} instead")
     return extract_mod.extract_region(sess, region, probe.probe(), STORE.max_bytes)
 
 
@@ -163,12 +188,12 @@ async def extract(session: str, region_id: str) -> str:
         meta = await asyncio.to_thread(_extract_compute, session, region_id)
     except (SessionError, extract_mod.ExtractError) as exc:
         return _err(str(exc))
-    shown = meta["tree"][:limits.DEFAULT_MAX_ENTRIES]
+    cap = limits.DEFAULT_MAX_ENTRIES
     return _ok(f"extracted region {region_id}: {meta['file_count']} files, "
-               f"{meta['total_bytes']} B, reused={meta['reused']}",
-               **{**meta, "tree": shown,
-                  "limit_applied": limits.DEFAULT_MAX_ENTRIES,
-                  "remaining": len(meta["tree"]) - len(shown)})
+               f"{meta['total_bytes']} B, {len(meta['findings'])} findings, "
+               f"reused={meta['reused']}",
+               **{**_capped(meta, "findings", cap), "tree": meta["tree"][:cap],
+                  "limit_applied": cap, "remaining": max(0, len(meta["tree"]) - cap)})
 
 
 def _inside(base: Path, path: str) -> Path:
@@ -187,17 +212,19 @@ def _tree_compute(session_id: str, path: str | None, depth: int | None,
     if not root.is_dir():
         raise SessionError(f"nothing extracted at {path or '/'}")
     cap = max(1, min(max_entries or limits.DEFAULT_MAX_ENTRIES, limits.MAX_ENTRIES))
-    maxdepth = depth or 4
-    entries, total = [], 0
+    maxdepth = max(1, depth or 4)
+    entries, total, deeper = [], 0, 0
     for p in sorted(root.rglob("*")):
         if len(p.relative_to(root).parts) > maxdepth:
+            deeper += 1
             continue
         total += 1
         if len(entries) < cap:
             kind = "symlink" if p.is_symlink() else "dir" if p.is_dir() else "file"
             entries.append({"path": str(p.relative_to(base)), "kind": kind,
                             "size": p.lstat().st_size})
-    return {"entries": entries, "limit_applied": cap, "remaining": total - len(entries)}
+    return {"entries": entries, "limit_applied": cap, "remaining": total - len(entries),
+            "depth_applied": maxdepth, "below_depth": deeper}
 
 
 async def tree(session: str, path: str | None = None,
@@ -206,7 +233,8 @@ async def tree(session: str, path: str | None = None,
         d = await asyncio.to_thread(_tree_compute, session, path, depth, max_entries)
     except SessionError as exc:
         return _err(str(exc))
-    return _ok("extracted tree", **d)
+    return _ok(f"extracted tree, {d['below_depth']} entries below depth "
+               f"{d['depth_applied']} not listed", **d)
 
 
 def _extracted(session_id: str) -> Path:
@@ -218,13 +246,6 @@ def _file(base: Path, path: str) -> Path:
     if not p.is_file():
         raise SessionError(f"no extracted file at {path}")
     return p
-
-
-def _carve_regions(sess: ImageSession) -> list[dict]:
-    cache = sess.store_dir / CACHE_NAME
-    if not cache.is_file():
-        raise SessionError("no carve map for this session yet: call load first")
-    return json.loads(cache.read_text())["regions"]
 
 
 async def grep(session: str, pattern: str, glob: str | None = None,
@@ -255,7 +276,7 @@ def _hash_compute(session_id: str, path: str | None, max_entries: int | None) ->
     if path is None:
         sess = _session(session_id)
         image = memoryview(sess.read_image())
-        regions_found = _carve_regions(sess)
+        regions_found = _map(sess)["regions"]
         rows = [{"path": f"region:{r['region_id']}", "size": r["size"],
                  "sha256": hashlib.sha256(
                      image[r["offset"]:r["offset"] + r["size"]]).hexdigest()}
@@ -340,7 +361,7 @@ def _versions_compute(session_id: str) -> dict:
     sess = _session(session_id)
     image = memoryview(sess.read_image())
     rows: list[dict] = []
-    for r in _carve_regions(sess):
+    for r in _map(sess)["regions"]:
         window = image[r["offset"]:r["offset"] + min(r["size"], limits.MAX_WINDOW)]
         rows += query.fingerprints(window, f"region:{r['region_id']}")
     base = _extracted(session_id)

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -36,6 +38,27 @@ class ScratchFull(SessionError):
     pass
 
 
+def write_json(path: Path, value) -> None:
+    """Replace path in one step, so an interrupted write leaves the old file."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+
+
+def read_json(path: Path) -> dict | None:
+    """The object in path, or None when it is missing or damaged."""
+    try:
+        value = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 @dataclass(frozen=True)
 class ImageSession:
     session_id: str          # the image sha256 hex, full length
@@ -60,7 +83,9 @@ class ImageSession:
     def scratch_bytes(self) -> int:
         if not self.store_dir.exists():
             return 0
-        return sum(f.stat().st_size for f in self.store_dir.rglob("*") if f.is_file())
+        # Symlinks in an extracted rootfs are not charged at their target's size.
+        return sum(f.lstat().st_size for f in self.store_dir.rglob("*")
+                   if f.is_file() and not f.is_symlink())
 
 
 class SessionStore:
@@ -94,8 +119,7 @@ class SessionStore:
                 f"the file is {digest}. Analysis will not begin.")
         store_dir = self.root / digest
         store_dir.mkdir(parents=True, exist_ok=True)
-        (store_dir / SESSION_FILE).write_text(
-            json.dumps({"image_path": str(p.resolve()), "size": size}))
+        write_json(store_dir / SESSION_FILE, {"image_path": str(p.resolve()), "size": size})
         return ImageSession(session_id=digest, image_path=p, size=size,
                             sha256=digest, store_dir=store_dir)
 
@@ -108,6 +132,9 @@ class SessionStore:
         meta_path = store_dir / SESSION_FILE
         if not meta_path.is_file():
             raise SessionError(f"no such session {session_id!r}")
-        meta = json.loads(meta_path.read_text())
+        meta = read_json(meta_path)
+        if meta is None:
+            raise SessionError(f"session {session_id} has a damaged {SESSION_FILE}: "
+                               "load the image again")
         return ImageSession(session_id=session_id, image_path=Path(meta["image_path"]),
                             size=meta["size"], sha256=session_id, store_dir=store_dir)

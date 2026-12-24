@@ -20,6 +20,17 @@
 > 9. The spec's `plan(session, edits)` has no `region_id`; this plan adds one. Update the spec or the plan so they agree.
 > 10. Everything about a "v1" JFFS2 layout and a faulty host `jffs2reader` is withdrawn: Data1 is standard JFFS2 (see the findings' corrections). That removes `not_understood` items 8 and 9 as written. Task 6 should use `synth.dirent`, `synth.inode` and `synth.jffs2_fs` from Plan 1 Task 11, whose file set differs from the one asserted here.
 > 11. `PARE_FW_JFFS2_DIR` in Task 8 is `firmware/slices/jffs2-root-data1`.
+>
+> **From the code review, 2026-12-23** (read from this text, not reproduced, since nothing here is built)
+>
+> 12. File edits are accepted only for regions named `jffs2` or `jffs2-node`. With a layout log, Data1 is a console region of kind `partition`. Accept partitions whose resolved format is JFFS2, and use the partition's size as the candidate size.
+> 13. `slot_span` ends the slot at the end of the `0xFF` run, which can extend into an erased neighbouring partition. Bound it by the console partition, and refuse to build when the slot end is not known.
+> 14. `candidate` writes the image, then the manifest. If the second write fails, an image is left without its manifest. Write the manifest first, or remove the image on failure, and test that case.
+> 15. A Data1 candidate loses ownership, modes, symlinks and empty directories, because the extracted tree holds only regular files. Carry them from the JFFS2 nodes (`mkfs.jffs2` takes a device table), or refuse and list what would be lost.
+> 16. `build_fresh` compares only file names after reading the image back. Compare each file's sha256, and fail on any reader finding.
+> 17. Staging copies the extracted directory. Plan 1 now keeps its extraction records in `extract-records/`, outside that directory, so they are no longer staged. Test this with a real `extract` call.
+> 18. `candidate` takes `plan_id` and `region_id` but does not compare the plan's own region. Refuse when they differ, or drop `region_id`.
+> 19. `plan_id` comes from the model and becomes part of a path. Accept only 12 lowercase hex digits.
 
 **Goal:** The candidate-build surface of spec §6: a no-op round-trip gate, then `plan` and `candidate` that rebuild a modified A/B Firmware slot (Decision N2) in the spike-proven `PACK + uImage + LZMA-alone + 0xFF` format, plus fresh-filesystem candidates for Data1 gated on the worker's own JFFS2 reader — every candidate carrying the manifest §6 demands, with "what was not understood" as a first-class field.
 

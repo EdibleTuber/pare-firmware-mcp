@@ -33,16 +33,30 @@ class LayoutEvidence:
     partitions: tuple[ConsolePartition, ...]
     declared_count: int | None
     source: str
+    device: str | None = None
 
 
-def parse_console_layout(text: str) -> LayoutEvidence:
-    declared = None
-    parts: list[ConsolePartition] = []
+def parse_console_layout(text: str, image_size: int | None = None) -> LayoutEvidence:
+    """The partition table in a console log. A later boot replaces an earlier
+    one unless its table was cut short. When the log has tables for several
+    flash devices, image_size decides which one is meant."""
+    tables: dict[str | None, LayoutEvidence] = {}
+    device, declared, parts = None, None, []
+
+    def close() -> None:
+        old = tables.get(device)
+        complete = declared is None or len(parts) >= declared
+        if parts and (old is None or complete or len(parts) >= len(old.partitions)):
+            tables[device] = LayoutEvidence(tuple(parts), declared, "console-log", device)
+
     lines = text.splitlines()
+    headed = False
     for line in lines:
         h = _HEADER_RE.search(line)
         if h:
-            declared, parts = int(h.group(1)), []      # a later boot replaces an earlier one
+            close()
+            headed = True
+            declared, device, parts = int(h.group(1)), h.group(2), []
             continue
         m = _RANGE_RE.match(line)
         if not m:
@@ -52,12 +66,22 @@ def parse_console_layout(text: str) -> LayoutEvidence:
             raise NotAPartitionTable(
                 f'partition "{name}" has inverted range 0x{start:x}-0x{end:x}')
         parts.append(ConsolePartition(name=name, start=start, end=end))
-    if not parts:
+    close()
+    if len(tables) > 1:
+        tables.pop(None, None)                     # rows seen before any header
+    if not tables:
         raise NotAPartitionTable(
             f"not a partition table: no MTD range lines in {len(lines)} lines "
-            f"(header present: {declared is not None})")
-    return LayoutEvidence(partitions=tuple(parts), declared_count=declared,
-                          source="console-log")
+            f"(header present: {headed})")
+    if len(tables) > 1:
+        fits = [t for t in tables.values()
+                if max(p.end for p in t.partitions) == image_size]
+        if len(fits) != 1:
+            raise NotAPartitionTable(
+                f"the log has partition tables for {', '.join(map(str, tables))}, and "
+                "the image size does not say which one applies: pass a log with one")
+        return fits[0]
+    return next(iter(tables.values()))
 
 
 def merge_carve_with_console(m: CarveMap, ev: LayoutEvidence) -> tuple[CarveMap, list[dict]]:

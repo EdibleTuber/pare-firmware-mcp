@@ -10,6 +10,9 @@ import math
 import re
 from collections import Counter
 
+# Raise this whenever scan_bytes can give a different map for the same bytes:
+# maps cached by an older version are then rebuilt.
+SCAN_VERSION = 1
 ERASE_RUN_MIN = 0x10000      # the spike-confirmed erase size on this target
 _NOT_FF = re.compile(rb"[^\xff]")
 

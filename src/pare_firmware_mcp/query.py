@@ -14,7 +14,6 @@ from fnmatch import fnmatch
 from pathlib import Path
 
 from pare_firmware_mcp import limits
-from pare_firmware_mcp.extract import META
 
 CONTEXT_BYTES = 200
 
@@ -28,11 +27,10 @@ def clamp(value: int | None, default: int, maximum: int) -> int:
 
 
 def files(base: Path, root: Path | None = None) -> list[Path]:
-    """Extracted files under root (default base), without symlinks (an extracted rootfs can link to host
-    paths) and without this worker's own extract.json records."""
+    """Extracted files under root (default base), without symlinks: an extracted rootfs
+    can link to host paths."""
     return [p for p in sorted((root or base).rglob("*"))
-            if p.is_file() and not p.is_symlink()
-            and not (p.name == META and p.parent.parent == base)]
+            if p.is_file() and not p.is_symlink()]
 
 
 def read_capped(path: Path, cap: int) -> bytes:

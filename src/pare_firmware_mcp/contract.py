@@ -75,11 +75,13 @@ TOOL_SPECS: list[ToolSpec] = [
              "Idempotent: a second call returns the same tree, it does not "
              "re-run. JFFS2 uses this worker's own reader. Refuses with a "
              "named error when no extractor exists for the region type, or "
-             "when the session scratch quota would be crossed.",
+             "when the session scratch quota would be crossed. Read findings: "
+             "they name damaged, skipped or uncertain content.",
              _in(session={"type": "string"}, region_id={"type": "string"})),
     ToolSpec("tree", "low",
              "STATIC. List the extracted tree of a session (relative paths, "
-             "kinds, sizes). Bounded: defaults to "
+             "kinds, sizes), 4 levels deep unless depth is given; below_depth "
+             "counts what lies deeper. Bounded: defaults to "
              f"{limits.DEFAULT_MAX_ENTRIES} entries, clamped at "
              f"{limits.MAX_ENTRIES}, with limit_applied and remaining.",
              _in(session={"type": "string"}, path={"type": "string"},
