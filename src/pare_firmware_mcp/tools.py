@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 from dataclasses import asdict
 from pathlib import Path
 
@@ -37,8 +38,6 @@ def _err(message: str) -> str:
 
 def _read_layout(layout_path: str, image_path: str) -> layout.LayoutEvidence:
     p, image = Path(layout_path), Path(image_path)
-    if not p.is_file():
-        raise SessionError(f"no such layout file: {p}")
     with p.open("rb") as f:
         raw = f.read(limits.MAX_LAYOUT_BYTES + 1)
     if len(raw) > limits.MAX_LAYOUT_BYTES:
@@ -89,8 +88,24 @@ def _map(sess: ImageSession) -> dict:
     return data
 
 
+def _find(image_path: str, layout_path: str | None) -> tuple[str, str | None]:
+    """Both paths with ~ expanded, or one refusal naming every missing file."""
+    found, missing = [], []
+    for what, given in (("image", image_path), ("layout", layout_path)):
+        p = os.path.expanduser(given) if given else None
+        found.append(p)
+        if p and not os.path.isfile(p):
+            hint = "" if os.path.isabs(p) else \
+                f" ({given!r} is a relative path: give the full path)"
+            missing.append(f"no such {what} file: {os.path.abspath(p)}{hint}")
+    if missing:
+        raise SessionError("; ".join(missing))
+    return found[0] or image_path, found[1]
+
+
 def _load_compute(image_path: str, layout_path: str | None,
                   expected_sha256: str | None) -> dict:
+    image_path, layout_path = _find(image_path, layout_path)
     evidence = _read_layout(layout_path, image_path) if layout_path else None
     sess = STORE.open(image_path, expected_sha256=expected_sha256)
     SESSIONS[sess.session_id] = sess

@@ -15,7 +15,7 @@ import zlib
 
 import pytest
 
-from pare_firmware_mcp import layout, limits, query, scan, session, tools
+from pare_firmware_mcp import layout, limits, query, scan, server, session, tools
 from pare_firmware_mcp.formats import jffs2
 from tests.fixtures import synth
 
@@ -491,3 +491,59 @@ def test_read_file_does_not_hold_a_huge_line_in_memory(tmp_path):
     tracemalloc.stop()
     assert got["truncated_at_byte"] == 100 and got["remaining_lines"] == 0
     assert peak < 8 << 20
+
+
+# First live run through PARE, 2026-12-24: the model sent ~ paths and the word
+# None for the options it did not want.
+
+def call(name, **args):
+    """A call through the MCP server, as a client makes it."""
+    out = asyncio.run(server.build_server().call_tool(name, args))
+    blocks = out[0] if isinstance(out, tuple) else out
+    return json.loads(blocks[0].text)
+
+
+@pytest.fixture
+def home(load, tmp_path, monkeypatch):
+    load(b"\xff" * 0x2000, table((0, 0x1000, "A"), (0x1000, 0x2000, "B")))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    return tmp_path
+
+
+def test_load_accepts_paths_under_the_home_directory(home):
+    out = call("load", image_path="~/image", layout_path="~/log")
+    assert out["image_path"] == str(home / "image")
+    assert [p["name"] for p in out["layout"]["partitions"]] == ["A", "B"]
+
+
+@pytest.mark.parametrize("word", ["None", "null", "", " none "])
+def test_the_word_none_means_an_option_was_not_given(home, word):
+    out = call("load", image_path=str(home / "image"), layout_path=word, expected_sha256=word)
+    assert "error" not in out
+    s = out["session"]
+    assert call("regions", session=s, region_id=word, kind=word, max_regions=word)["regions"]
+    assert "nothing extracted" in call("grep", session=s, pattern="x", glob=word,
+                                       ignore_case=word, max_hits=word)["error"]
+
+
+def test_the_word_none_is_kept_in_a_required_argument(home):
+    out = call("load", image_path="None")
+    assert "no such image file" in out["error"]
+
+
+def test_a_wrong_checksum_is_still_refused(home):
+    assert "mismatch" in call("load", image_path="~/image", expected_sha256="0" * 64)["error"]
+
+
+def test_missing_files_are_all_named_with_the_path_that_was_tried(home, monkeypatch):
+    monkeypatch.chdir(home)
+    err = call("load", image_path="~/gone.bin", layout_path="gone.log")["error"]
+    assert f"no such image file: {home}/gone.bin" in err
+    assert f"no such layout file: {home}/gone.log" in err
+    assert "'gone.log' is a relative path: give the full path" in err
+
+
+def test_a_layout_that_is_not_a_boot_log_says_what_is_wanted(home):
+    (home / "log").write_text('{"partitions": [{"name": "boot", "offset": 0}]}')
+    err = call("load", image_path="~/image", layout_path="~/log")["error"]
+    assert "not a partition table" in err and "Creating" in err

@@ -72,7 +72,9 @@ def parse_console_layout(text: str, image_size: int | None = None) -> LayoutEvid
     if not tables:
         raise NotAPartitionTable(
             f"not a partition table: no MTD range lines in {len(lines)} lines "
-            f"(header present: {headed})")
+            f"(header present: {headed}). Wanted: the device's boot log as captured, with "
+            'the kernel lines \'Creating 2 MTD partitions on "..."\' and '
+            '\'0x000000000000-0x000000030000 : "name"\'')
     if len(tables) > 1:
         fits = [t for t in tables.values()
                 if max(p.end for p in t.partitions) == image_size]

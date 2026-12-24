@@ -19,8 +19,23 @@ except ModuleNotFoundError as exc:
     tools_mod = None
 
 
+# What a model writes for an option it does not want to give.
+_NOT_GIVEN = {"", "none", "null"}
+
+
+class _Server(FastMCP):
+    async def call_tool(self, name, arguments):
+        """Drop options sent as the word None, before they are type-checked.
+        A required argument is passed on as it is."""
+        tool = self._tool_manager.get_tool(name)
+        required = tool.parameters.get("required", []) if tool else arguments
+        return await super().call_tool(name, {
+            k: v for k, v in arguments.items()
+            if k in required or not (isinstance(v, str) and v.strip().lower() in _NOT_GIVEN)})
+
+
 def build_server() -> FastMCP:
-    server = FastMCP("pare-firmware-mcp")
+    server = _Server("pare-firmware-mcp")
     for spec in TOOL_SPECS:
         handler = getattr(tools_mod, spec.name, None) if tools_mod else None
         if handler is None:
