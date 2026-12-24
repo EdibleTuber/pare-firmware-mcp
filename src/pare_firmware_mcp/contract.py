@@ -81,6 +81,37 @@ TOOL_SPECS: list[ToolSpec] = [
              f"{limits.MAX_ENTRIES}, with limit_applied and remaining.",
              _in(session={"type": "string"}, path={"type": "string"},
                  depth={"type": "integer"}, max_entries={"type": "integer"})),
+    ToolSpec("grep", "low",
+             "STATIC. Regex over the extracted files. CASE-SENSITIVE by default; "
+             "pass ignore_case=true otherwise, and name which was used with any "
+             "count you report. A file larger than "
+             f"{limits.SCAN_FILE_CAP} B is searched up to that point and listed in "
+             f"files_cut_at_cap. Bounded: default {limits.DEFAULT_MAX_HITS} hits, "
+             f"clamp {limits.MAX_HITS}, with limit_applied and remaining.",
+             _in(session={"type": "string"}, pattern={"type": "string"},
+                 glob={"type": "string"}, ignore_case={"type": "boolean"},
+                 max_hits={"type": "integer"})),
+    ToolSpec("read_file", "low",
+             "STATIC. Whole lines of one extracted file from from_line (1-based). "
+             f"Bounded: default {limits.DEFAULT_MAX_BYTES} B, clamp "
+             f"{limits.MAX_BYTES}, with truncated, remaining_lines and "
+             "truncated_at_byte.",
+             _in(session={"type": "string"}, path={"type": "string"},
+                 from_line={"type": "integer"}, max_bytes={"type": "integer"})),
+    ToolSpec("hash", "low",
+             "STATIC. sha256 of one extracted file, or with no path of every "
+             "region (listed as region:<id>) and every extracted file, up to "
+             f"{limits.MAX_ENTRIES} entries, with limit_applied and remaining.",
+             _in(session={"type": "string"}, path={"type": "string"})),
+    ToolSpec("strings", "low",
+             "STATIC. Printable ASCII runs of 4 or more bytes in one region or "
+             f"one extracted file, from a {limits.DEFAULT_WINDOW} B window at "
+             "offset; next_offset continues. Compressed regions must be extracted "
+             f"first. Bounded: default {limits.DEFAULT_MAX_STRINGS}, clamp "
+             f"{limits.MAX_STRINGS}, with limit_applied and remaining.",
+             _in(session={"type": "string"}, region_id={"type": "string"},
+                 path={"type": "string"}, offset={"type": "integer"},
+                 max_strings={"type": "integer"})),
 ]
 
 

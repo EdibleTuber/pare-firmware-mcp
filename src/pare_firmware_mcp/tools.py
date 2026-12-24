@@ -9,11 +9,12 @@ asyncio.to_thread when a call is more than a dict lookup.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 
 from pare_firmware_mcp import extract as extract_mod
-from pare_firmware_mcp import limits, probe, scan
+from pare_firmware_mcp import limits, probe, query, scan
 from pare_firmware_mcp.session import ImageSession, SessionError, SessionStore
 
 STORE = SessionStore.from_config()
@@ -182,3 +183,100 @@ async def tree(session: str, path: str | None = None,
     except SessionError as exc:
         return _err(str(exc))
     return _ok("extracted tree", **d)
+
+
+def _extracted(session_id: str) -> Path:
+    return (_session(session_id).store_dir / "extracted").resolve()
+
+
+def _file(base: Path, path: str) -> Path:
+    p = _inside(base, path)
+    if not p.is_file():
+        raise SessionError(f"no extracted file at {path}")
+    return p
+
+
+def _carve_regions(sess: ImageSession) -> list[dict]:
+    cache = sess.store_dir / CACHE_NAME
+    if not cache.is_file():
+        raise SessionError("no carve map for this session yet: call load first")
+    return json.loads(cache.read_text())["regions"]
+
+
+async def grep(session: str, pattern: str, glob: str | None = None,
+               ignore_case: bool = False, max_hits: int | None = None) -> str:
+    try:
+        d = await asyncio.to_thread(query.grep, _extracted(session), pattern, glob=glob,
+                                    ignore_case=ignore_case, max_hits=max_hits)
+    except (SessionError, query.QueryError) as exc:
+        return _err(str(exc))
+    return _ok(f"{len(d['hits']) + d['remaining']} hits", **d)
+
+
+async def read_file(session: str, path: str, from_line: int = 1,
+                    max_bytes: int | None = None) -> str:
+    try:
+        target = _file(_extracted(session), path)
+        d = await asyncio.to_thread(query.read_file, target, from_line, max_bytes)
+    except SessionError as exc:
+        return _err(str(exc))
+    return _ok(f"window of {path}", **d)
+
+
+def _hash_compute(session_id: str, path: str | None) -> dict:
+    base = _extracted(session_id)
+    cap = limits.MAX_ENTRIES
+    if path is not None:
+        return {"entries": [query.hash_file(base, _file(base, path))],
+                "limit_applied": cap, "remaining": 0}
+    sess = _session(session_id)
+    image = memoryview(sess.read_image())
+    rows = [{"path": f"region:{r['region_id']}", "size": r["size"],
+             "sha256": hashlib.sha256(image[r["offset"]:r["offset"] + r["size"]]).hexdigest()}
+            for r in _carve_regions(sess)[:cap]]
+    found = query.files(base)
+    total = len(_carve_regions(sess)) + len(found)
+    rows += [query.hash_file(base, p) for p in found[:cap - len(rows)]]
+    return {"entries": rows, "limit_applied": cap, "remaining": total - len(rows)}
+
+
+async def hash(session: str, path: str | None = None) -> str:
+    try:
+        d = await asyncio.to_thread(_hash_compute, session, path)
+    except SessionError as exc:
+        return _err(str(exc))
+    return _ok(f"{len(d['entries'])} hashes", **d)
+
+
+def _strings_compute(session_id: str, region_id: str | None, path: str | None,
+                     offset: int, max_strings: int | None) -> dict:
+    if (region_id is None) == (path is None):
+        raise SessionError("strings needs exactly one of region_id or path")
+    offset = max(0, offset)
+    if path is not None:
+        target = _file(_extracted(session_id), path)
+        size = target.stat().st_size
+        with target.open("rb") as f:
+            f.seek(offset)
+            data = f.read(limits.DEFAULT_WINDOW)
+    else:
+        sess = _session(session_id)
+        r = _region(sess, region_id)
+        size = r["size"]
+        start = r["offset"] + min(offset, size)
+        data = sess.read_image()[start:min(start + limits.DEFAULT_WINDOW,
+                                           r["offset"] + size)]
+    end = offset + len(data)
+    return {**query.strings(data, base_offset=offset, max_strings=max_strings),
+            "window": [offset, end], "size": size,
+            "next_offset": end if end < size else None}
+
+
+async def strings(session: str, region_id: str | None = None, path: str | None = None,
+                  offset: int = 0, max_strings: int | None = None) -> str:
+    try:
+        d = await asyncio.to_thread(_strings_compute, session, region_id, path,
+                                    offset, max_strings)
+    except SessionError as exc:
+        return _err(str(exc))
+    return _ok(f"{len(d['strings'])} strings", **d)

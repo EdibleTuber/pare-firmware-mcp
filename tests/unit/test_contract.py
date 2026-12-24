@@ -12,7 +12,8 @@ from pare_worker_kit import PRODUCES_RESULT, VALID_RISK_TIERS
 from pare_firmware_mcp.contract import CONTRACT_VERSION, TOOL_SPECS
 from pare_firmware_mcp import limits
 
-EXPECTED = {"load", "status", "regions", "extract", "tree"}
+EXPECTED = {"load", "status", "regions", "extract", "tree",
+            "grep", "read_file", "hash", "strings"}
 ALLOWED_IMPORT_ROOTS = {"__future__", "dataclasses", "typing",
                         "pare_worker_kit", "pare_firmware_mcp"}
 

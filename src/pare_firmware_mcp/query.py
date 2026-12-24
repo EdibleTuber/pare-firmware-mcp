@@ -1,0 +1,125 @@
+"""Bounded questions over the extracted tree and over image regions.
+
+Everything here takes paths the handlers have already confined, and returns
+counts, hashes and short windows, never whole files (spec §4 rule 1).
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from fnmatch import fnmatch
+from pathlib import Path
+
+from pare_firmware_mcp import limits
+from pare_firmware_mcp.extract import META
+
+CONTEXT_BYTES = 200
+
+
+class QueryError(Exception):
+    pass
+
+
+def clamp(value: int | None, default: int, maximum: int) -> int:
+    return max(1, min(value or default, maximum))
+
+
+def files(base: Path) -> list[Path]:
+    """Extracted files, without symlinks (an extracted rootfs can link to host
+    paths) and without this worker's own extract.json records."""
+    return [p for p in sorted(base.rglob("*"))
+            if p.is_file() and not p.is_symlink()
+            and not (p.name == META and p.parent.parent == base)]
+
+
+def read_capped(path: Path, cap: int) -> bytes:
+    with path.open("rb") as f:
+        return f.read(cap)
+
+
+def _text(raw: bytes, cap: int = CONTEXT_BYTES) -> str:
+    # Undecodable bytes grow when replaced, so the cap is applied to the output.
+    return raw.decode("utf-8", "replace").encode()[:cap].decode("utf-8", "ignore")
+
+
+def _context(line: bytes, start: int, end: int) -> str:
+    # The match comes first in the budget, then what precedes and follows it.
+    match = _text(line[start:end])
+    room = CONTEXT_BYTES - len(match.encode())
+    before = line[max(0, start - 100):start].decode("utf-8", "replace").encode()
+    before = before[len(before) - min(len(before), room // 2):].decode("utf-8", "ignore")
+    return before + match + _text(line[end:end + 100], room - len(before.encode()))
+
+
+def grep(base: Path, pattern: str, *, glob: str | None = None,
+         ignore_case: bool = False, max_hits: int | None = None) -> dict:
+    try:
+        rx = re.compile(pattern.encode(), re.IGNORECASE if ignore_case else 0)
+    except re.error as exc:
+        raise QueryError(f"invalid pattern {pattern!r}: {exc}") from None
+    cap = clamp(max_hits, limits.DEFAULT_MAX_HITS, limits.MAX_HITS)
+    hits: list[dict] = []
+    cut: list[str] = []
+    total = 0
+    for p in files(base):
+        rel = str(p.relative_to(base))
+        if glob is not None and not fnmatch(rel, glob):
+            continue
+        if p.stat().st_size > limits.SCAN_FILE_CAP:
+            cut.append(rel)
+        start = 0
+        for number, line in enumerate(read_capped(p, limits.SCAN_FILE_CAP).split(b"\n"), 1):
+            for m in rx.finditer(line):
+                if m.start() == m.end():
+                    continue
+                total += 1
+                if len(hits) < cap:
+                    hits.append({"file": rel, "line": number,
+                                 "byte_offset": start + m.start(),
+                                 "match": _text(m.group()),
+                                 "context": _context(line, m.start(), m.end())})
+            start += len(line) + 1
+    return {"hits": hits, "limit_applied": cap, "remaining": total - len(hits),
+            "ignore_case": ignore_case, "files_cut_at_cap": cut[:limits.DEFAULT_MAX_ENTRIES]}
+
+
+def read_file(path: Path, from_line: int = 1, max_bytes: int | None = None) -> dict:
+    """Whole lines from from_line that fit in max_bytes. A first line that does
+    not fit is cut, and truncated_at_byte says where."""
+    cap = clamp(max_bytes, limits.DEFAULT_MAX_BYTES, limits.MAX_BYTES)
+    out = b""
+    cut_at = None
+    remaining = 0
+    with path.open("rb") as f:
+        for number, line in enumerate(f, 1):
+            if number < from_line:
+                continue
+            if remaining or cut_at is not None or len(out) + len(line) > cap:
+                if not out:
+                    out, cut_at = line[:cap], cap
+                else:
+                    remaining += 1
+            else:
+                out += line
+    return {"text": out.decode("utf-8", "replace"), "from_line": from_line,
+            "limit_applied": cap, "truncated": bool(remaining) or cut_at is not None,
+            "remaining_lines": remaining, "truncated_at_byte": cut_at}
+
+
+def hash_file(base: Path, path: Path) -> dict:
+    with path.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    return {"path": str(path.relative_to(base)), "size": path.stat().st_size,
+            "sha256": digest}
+
+
+def strings(data: bytes, *, base_offset: int = 0, min_len: int = 4,
+            max_strings: int | None = None) -> dict:
+    cap = clamp(max_strings, limits.DEFAULT_MAX_STRINGS, limits.MAX_STRINGS)
+    rows: list[dict] = []
+    total = 0
+    for m in re.finditer(rb"[\x20-\x7e]{%d,}" % min_len, data):
+        total += 1
+        if len(rows) < cap:
+            rows.append({"offset": base_offset + m.start(), "string": _text(m.group())})
+    return {"strings": rows, "limit_applied": cap, "remaining": total - len(rows)}
