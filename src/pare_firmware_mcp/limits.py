@@ -1,0 +1,29 @@
+"""Every bounded surface's default and clamp, in one place.
+
+Spec §4 rule 1: anything unbounded carries a default, a hard clamp,
+`limit_applied`, and `remaining`. contract descriptions quote THESE numbers by
+import (the pare-hardware `ringbuffer.MAX_READ_LIMIT` precedent) so a
+description can never drift away from the clamp the handler enforces.
+"""
+
+DEFAULT_MAX_REGIONS = 200
+MAX_REGIONS = 2000
+
+DEFAULT_MAX_ENTRIES = 200
+MAX_ENTRIES = 2000
+
+DEFAULT_MAX_HITS = 100
+MAX_HITS = 1000
+
+DEFAULT_MAX_BYTES = 8192          # read_file windows
+MAX_BYTES = 65536
+
+DEFAULT_MAX_STRINGS = 200
+MAX_STRINGS = 2000
+
+DEFAULT_MAX_LINES = 200           # grep context lines
+MAX_LINES = 2000
+
+SCAN_FILE_CAP = 16 << 20          # bytes of one file grep will scan before reporting `remaining`
+DEFAULT_WINDOW = 1 << 20          # strings windows over raw region bytes
+MAX_WINDOW = 8 << 20
