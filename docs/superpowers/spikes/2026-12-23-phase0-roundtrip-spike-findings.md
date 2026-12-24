@@ -9,6 +9,8 @@ byte probes. All findings verified by re-running. This document is the durable o
 `ca0f57d28f18bbe1bd62a0e060b6a168f50ede73ec42b507504a8ee58d2d32a0`; `Firmware1.bin` sha256 `c6e95720d084ffc7…`
 — **identical to `Firmware2.bin`**: the factory A/B slots are byte-identical; `Data1.bin` `2a07962f…`, `Data2.bin` `53634640…` (differ).
 
+**Corrected 2026-12-23 (second pass).** The JFFS2 section, the payload contents and the Data1 recommendation below were wrong and have been rewritten. The JFFS2 node types had been read byte-swapped, which led to a "v1 layout" that does not exist and to blaming the host `jffs2reader`. The payload's compressed initramfs had been missed. The slot layout and the no-op rebuild stand.
+
 ## Q1 — Can Firmware1 be extracted and rebuilt byte-identically?
 
 **Slot map (both slots, verified):**
@@ -25,10 +27,11 @@ byte probes. All findings verified by re-running. This document is the durable o
 - `531507.gz` is a **binwalk false positive**: binwalk names carves in hex; 0x531507 = 5,444,871 dec = a
   coincidental `1f8b 08` inside the compressed stream. It does not gunzip ("invalid block type") and is absent
   from the payload. Spec §2's open question resolves: it sits in the *slot* (compressed region) as noise.
-- Payload contents: kernel binary (`Linux version 3.10.14 (root@ubuntu) …` string at 3,104,860); Ralink
-  calibration `IKCFG_ST` at 3,113,152 with a small gzip member at 3,113,160 (38 KB of text); `cpio-newc` magic at
-  3,536,124 (embedded initramfs candidate, consistent with `root=/dev/ram0` + `## No initrd`); `8519` byte pairs ×108
-  (embedded jffs2-looking content, unresolved); **no squashfs magic anywhere in the image**.
+- Payload contents: kernel binary (`Linux version 3.10.14 (root@ubuntu) …` string at 3,104,860); kernel config `IKCFG_ST` at
+  3,113,152 with a gzip member at 3,113,160 (38 KB of text); and an **LZO-compressed (lzop) initramfs at 0x3f4728**: 115 blocks,
+  ending at 0xf5c7d1, 29,932,544 bytes unpacked, a `cpio` newc archive of 735 entries including `usr/sbin/autorun`. This is the
+  root filesystem. The `070701` at 3,536,124 is a string in the kernel's unpacker, not an archive. No squashfs (`hsqs`) anywhere.
+- The broker hostname occurs 0 times in the payload and once in the unpacked initramfs, in `home/cube` (1,972,268 B).
 - **Extraction: ✓** (python-lzma, stdlib). **Re-compression: never byte-identical** to vendor bytes (python presets give
   11,284,286–12,276,830 B vs vendor 11,302,811 B). **Byte-identical no-op rebuild: ✓ only by carrying the original
   stream through unmodified.**
@@ -42,19 +45,16 @@ byte probes. All findings verified by re-running. This document is the durable o
 
 ## Q2 — Can Data1's JFFS2 be rebuilt at all?
 
-- Data1 is JFFS2 in the **old (v1-era) node layout**: every node magic is 0x1985 (`85 19`) with a *type* field after it
-  (dirent 0x01E0, cleanmarker-type 0x0320); modern magics 0x1981/1982/1983 occur **zero** times. Erase size
-  **0x10000 confirmed** (48 cleanmarkers exactly on 64 KiB boundaries). Dirent versions 3/4/5 → rewritten files →
-  obsolete nodes: **byte-identical rebuild is impossible by design** (log-structured history + vendor v1 layout).
-- Modern host `jffs2reader` **reads the golden Data1 fully**: lists all 4 files; `-f /<name>` extracts all four sha-identical
-  to `jffs2-root-data1/`.
-- `mkfs.jffs2` (mtd-utils, present: mkfs.jffs2/sumtool/jffs2reader/flashcp) rebuilds a functional image from the 4 files:
-  **all four dirents are present in the written image** (verified by byte search), but this host `jffs2reader` reassembles
-  only 3 of 4 from modern images (`ArmSchedule.cfg` rc=255, independent of compression: reproduced with
-  `--compression-mode=none`) → **reader quirk, not mkfs fault**. Authoritative validation requires a kernel mount (bench).
-- **Verdict: functional rebuild — YES** (device kernel 3.10.14 reads modern v2 nodes natively; Data1 candidates are
-  *fresh filesystem images*, never diff-patched goldens). Byte-identical — NO. Host tooling cannot fully self-verify:
-  Phase 4 must either grow the worker's own JFFS2 reader (also needed for v1 parsing) or gate Data1 candidates on a bench mount.
+- Data1 is **standard little-endian JFFS2**: magic 0x1985 with node types 0xE001 (dirent), 0xE002 (inode) and 0x2003
+  (cleanmarker), as in Linux `jffs2.h`. Erase size 0x10000. Most inode nodes are obsolete: the kernel clears the ACCURATE bit in
+  place, so their type reads 0xC002. File data is zlib-compressed. A byte-identical rebuild from the files alone is not possible,
+  because the image carries that history.
+- A reader written from `jffs2.h`, checking every CRC, recovers all 4 files (three `.cfg` and `UserOperation.bin`)
+  byte-identical to `jffs2-root-data1/`.
+- The same reader recovers all 4 files from a fresh `mkfs.jffs2 -l -e 0x10000` image, so `mkfs.jffs2` output is sound. The
+  earlier `jffs2reader` failure on `ArmSchedule.cfg` was not re-investigated.
+- **Verdict: functional rebuild YES**, byte-identical NO. The worker's own reader can verify a rebuilt image on the host. A kernel
+  mount on the bench is still the final check.
 
 ## Q3 — The 320-byte slot header (§6 unknowns 1–3)
 
@@ -81,15 +81,16 @@ byte probes. All findings verified by re-running. This document is the durable o
 
 ## Corrections to spec §2's recorded measurements
 
-- `mqtt` counts are case-sensitive: lowercase-only gives 0/0/0; case-insensitive gives **Data1 0 / Firmware1.bin 1 /
-  payload 7** (the spec's "0/1/4" mixed cases). The regression script must pin the 0/1/7 case-insensitive values.
+- `mqtt` counts depend on case: case-sensitive gives 0/0/0; case-insensitive gives **Data1 0 / Firmware1.bin 1 / payload 7**. The
+  payload hits are fragments of LZO-compressed data. The regression script must pin the case-insensitive values.
+- Spec §8's "`Data1` → four `.cfg` files" is three `.cfg` files and `UserOperation.bin`.
 - Full-dump scan: exactly **two** `PACK` images (0x50000, 0xC50000) and two uImage magics; no hidden third image.
 - Bootloader strings near 0x1e7f8 include `STK00001` and a base64 `U2FsdGVkX1…` (OpenSSL `Salted__`) — the vendor
   recovery package may be encrypted; feeds §10 open item 1 (bench question, not a blocker).
 
 ## Recommendation (the §7 gate answer)
 
-**N2 (modified A/B Firmware slot) is feasible on this target; proceed to Phase 4 planning.** The format story for the
+**N2 (modified A/B Firmware slot): the slot container can be rebuilt. Editing userspace also needs an LZO initramfs repack, which is not yet demonstrated.** The format story for the
 Firmware slot is complete: header fields on the boot path are all recomputable, extraction and no-op candidate rebuild
 were demonstrated end-to-end with stdlib tools. Phase 4's rebuild pipeline: patch payload → re-compress with python-lzma
 `FORMAT_ALONE`, **dict 0x02000000 to match the vendor, and write the alone header in vendor form** (explicit uncompressed
@@ -100,8 +101,7 @@ context — verify by booting once); (3) recovery version-semantics for A/B. If 
 override-at-boot route. Byte-identical rebuild after re-compression is impossible; the candidate manifest's
 *"what was not understood"* field carries that honestly.
 
-Data1: candidate = fresh JFFS2 filesystem (`mkfs.jffs2 -e 0x10000`), byte-preservation abandoned; Phase 4 needs the
-worker's own JFFS2 reader (v1 and v2 layouts) because host tooling mis-verifies (proved both directions here).
+Data1: candidate = fresh JFFS2 filesystem (`mkfs.jffs2 -l -e 0x10000`), verified with the worker's own reader.
 
 ## Throwaway inventory (not committed; delete any time)
 
