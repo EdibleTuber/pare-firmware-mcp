@@ -128,8 +128,8 @@ class SessionStore:
         meta_path = store_dir / SESSION_FILE
         if not meta_path.is_file():
             raise SessionError(f"no such session {session_id!r}")
-        meta = read_json(meta_path)
-        if meta is None:
+        meta = read_json(meta_path) or {}
+        if not isinstance(meta.get("image_path"), str) or not isinstance(meta.get("size"), int):
             raise SessionError(f"session {session_id} has a damaged {SESSION_FILE}: "
                                "load the image again")
         return ImageSession(session_id=session_id, image_path=Path(meta["image_path"]),

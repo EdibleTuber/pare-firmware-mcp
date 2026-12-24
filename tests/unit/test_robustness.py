@@ -10,11 +10,12 @@ import struct
 import subprocess
 import sys
 import time
+import tracemalloc
 import zlib
 
 import pytest
 
-from pare_firmware_mcp import layout, limits, scan, session, tools
+from pare_firmware_mcp import layout, limits, query, scan, session, tools
 from pare_firmware_mcp.formats import jffs2
 from tests.fixtures import synth
 
@@ -351,3 +352,142 @@ for i in range(3000):
     assert "quota" in extract(out, "squashfs")["error"]
     assert time.monotonic() - started < 20
     assert not (store(out) / "partial").exists()
+
+
+# Found by the second opencode review, 2026-12-24.
+
+def test_grep_with_nothing_extracted_is_refused(load):
+    out = load(synth.build_image())
+    err = run(tools.grep(out["session"], "Linux"))["error"]
+    assert "nothing extracted" in err
+
+
+def test_grep_says_how_many_files_it_searched(load):
+    out = load(synth.build_image())
+    extract(out, "lzma-alone")
+    res = run(tools.grep(out["session"], "no such text"))
+    assert res["files_searched"] == 1 and res["summary"] == "0 hits in 1 files"
+    res = run(tools.grep(out["session"], "BusyBox", glob="*.cfg"))
+    assert "no extracted file matches glob '*.cfg'" in res["error"]
+
+
+def test_versions_says_what_it_searched(load):
+    out = load(synth.build_image())
+    res = run(tools.versions(out["session"]))
+    assert res["files_searched"] == 0 and "0 extracted files" in res["summary"]
+
+
+def test_console_log_over_the_size_limit_is_refused(load, monkeypatch):
+    text = table((0, 0x1000, "A"), (0x1000, 0x2000, "B"))
+    monkeypatch.setattr(limits, "MAX_LAYOUT_BYTES", len(text))
+    assert "error" not in load(b"\xff" * 0x2000, text)
+    err = load(b"\xff" * 0x2000, text + "\n")["error"]
+    assert "over the" in err and "partition table" in err
+
+
+@pytest.mark.parametrize("damage", [
+    lambda d: d["regions"][0].update(candidate=1),
+    lambda d: d["regions"][0].pop("evidence"),
+    lambda d: d["regions"][0].update(size=1 << 30),
+    lambda d: d["regions"][0].update(offset="0"),
+    lambda d: d["regions"].append(7),
+    lambda d: d.update(regions=None),
+    lambda d: d.update(image_size=5),
+    lambda d: d.pop("coverage"),
+    lambda d: d["coverage"].update(explained=1),
+    lambda d: d.pop("entropy_peaks"),
+    lambda d: d.pop("scan_version"),
+])
+def test_a_map_with_wrong_contents_is_refused_then_rebuilt(load, damage):
+    data = synth.build_image()
+    first = load(data, table((0, 0x10000, "Boot")))
+    p = store(first) / "carve.json"
+    d = json.loads(p.read_text())
+    damage(d)
+    p.write_text(json.dumps(d))
+    s = first["session"]
+    for call in (tools.regions(s), tools.hash(s), tools.versions(s), tools.extract(s, "r0")):
+        assert "call load" in run(call)["error"]
+    assert run(tools.status(s))["map_cached"] is False
+    again = load(data)
+    assert again["map_source"] == "scan"
+    assert (again["regions"], again["coverage"]) == (first["regions"], first["coverage"])
+
+
+@pytest.mark.parametrize("content", [
+    '{}', '{"partitions": [1]}', '{"partitions": [{"name": "A"}], "disagreements": []}'])
+def test_a_layout_file_with_wrong_contents_is_ignored(load, content):
+    data = synth.build_image()
+    first = load(data, table((0, 0x10000, "Boot")))
+    (store(first) / "layout.json").write_text(content)
+    assert load(data)["layout"] is None
+    (store(first) / "carve.json").unlink()
+    assert load(data)["map_source"] == "scan"
+
+
+def test_a_session_file_with_wrong_contents_is_a_named_refusal(load):
+    out = load(b"\xff" * 4096)
+    p = store(out) / "session.json"
+    for content in ('{}', '{"image_path": 5, "size": "x"}'):
+        p.write_text(content)
+        tools.SESSIONS.clear()
+        assert "load the image again" in run(tools.status(out["session"]))["error"]
+
+
+def test_an_extraction_record_with_wrong_contents_is_not_reused(load):
+    out = load(synth.build_image())
+    first = extract(out, "lzma-alone")
+    p, = (store(out) / "extract-records").glob("*.json")
+    d = json.loads(p.read_text())
+    del d["tree"]
+    p.write_text(json.dumps(d))
+    assert run(tools.status(out["session"]))["extracted"] == []
+    again = extract(out, "lzma-alone")
+    assert again["reused"] is False and again["tree"] == first["tree"]
+
+
+def test_all_is_never_a_region_and_an_odd_one_is_reported(load):
+    out = load(b"\xff" * 0x3000, table((0x1000, 0x2000, "ALL"), (0x2000, 0x3000, "boot")))
+    assert [r["name"] for r in out["regions"] if r["kind"] == "partition"] == ["boot"]
+    assert [d["console"]["name"] for d in out["disagreements"]] == ["ALL"]
+
+
+def _read_file_reference(path, from_line, cap):
+    """read_file as first written: simple, but it holds any line whole."""
+    out, cut_at, remaining = b"", None, 0
+    with path.open("rb") as f:
+        for number, line in enumerate(f, 1):
+            if number < from_line:
+                continue
+            if remaining or cut_at is not None or len(out) + len(line) > cap:
+                if not out:
+                    out, cut_at = line[:cap], cap
+                else:
+                    remaining += 1
+            else:
+                out += line
+    return out.decode("utf-8", "replace"), remaining, cut_at
+
+
+def test_read_file_gives_the_same_windows_as_the_simple_version(tmp_path, monkeypatch):
+    monkeypatch.setattr(query, "CHUNK", 7)
+    rnd = random.Random(1)
+    p = tmp_path / "f"
+    for _ in range(4000):
+        p.write_bytes(bytes(rnd.choices(b"ab\n", (4, 4, rnd.choice((0, 1, 4))),
+                                        k=rnd.randrange(40))))
+        line, cap = rnd.randrange(-1, 9), rnd.randrange(1, 30)
+        got = query.read_file(p, line, cap)
+        assert (got["text"], got["remaining_lines"], got["truncated_at_byte"]) == \
+            _read_file_reference(p, line, cap), (p.read_bytes(), line, cap)
+
+
+def test_read_file_does_not_hold_a_huge_line_in_memory(tmp_path):
+    p = tmp_path / "f"
+    p.write_bytes(b"\xff" * (64 << 20))
+    tracemalloc.start()
+    got = query.read_file(p, 1, 100)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert got["truncated_at_byte"] == 100 and got["remaining_lines"] == 0
+    assert peak < 8 << 20

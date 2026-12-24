@@ -16,7 +16,7 @@ from pathlib import Path
 
 from pare_firmware_mcp import extract as extract_mod
 from pare_firmware_mcp import layout, limits, probe, query, scan
-from pare_firmware_mcp.carve import CarveMap
+from pare_firmware_mcp.carve import CarveMap, RegionOutOfRange
 from pare_firmware_mcp.session import (
     ImageSession, SessionError, SessionStore, read_json, write_json,
 )
@@ -25,7 +25,6 @@ STORE = SessionStore.from_config()
 SESSIONS: dict[str, ImageSession] = {}
 CACHE_NAME = "carve.json"
 LAYOUT_NAME = "layout.json"
-MAX_LAYOUT_BYTES = 4 << 20
 
 
 def _ok(summary: str, **kw) -> str:
@@ -41,17 +40,37 @@ def _read_layout(layout_path: str, image_path: str) -> layout.LayoutEvidence:
     if not p.is_file():
         raise SessionError(f"no such layout file: {p}")
     with p.open("rb") as f:
-        text = f.read(MAX_LAYOUT_BYTES).decode("utf-8", "replace")
+        raw = f.read(limits.MAX_LAYOUT_BYTES + 1)
+    if len(raw) > limits.MAX_LAYOUT_BYTES:
+        raise SessionError(f"layout file {p} is over the {limits.MAX_LAYOUT_BYTES} B limit: pass "
+                           "only the part of the log that holds the partition table")
+    text = raw.decode("utf-8", "replace")
     return layout.parse_console_layout(text, image.stat().st_size if image.is_file() else None)
 
 
-def _known_layout(path: Path) -> layout.LayoutEvidence | None:
-    d = read_json(path)
-    if d is None:
+def _known_layout(path: Path) -> tuple[layout.LayoutEvidence, list[dict]] | None:
+    """The stored layout and its disagreements, or None when missing or damaged."""
+    d = read_json(path) or {}
+    try:
+        parts = tuple(layout.ConsolePartition(**p) for p in d["partitions"])
+        return layout.LayoutEvidence(parts, d["declared_count"], d["source"],
+                                     d["device"]), list(d["disagreements"])
+    except (KeyError, TypeError):
         return None
-    return layout.LayoutEvidence(
-        tuple(layout.ConsolePartition(**p) for p in d["partitions"]),
-        d["declared_count"], d["source"], d["device"])
+
+
+def _cached_map(sess: ImageSession) -> dict | None:
+    """The stored map, or None when it is missing, damaged, or from another
+    version of the scanner."""
+    d = read_json(sess.store_dir / CACHE_NAME)
+    try:
+        fresh = json.loads(json.dumps(CarveMap.from_dict(d).to_dict()))
+        ok = (d["image_size"] == sess.size and d["scan_version"] == scan.SCAN_VERSION
+              and isinstance(d["entropy_peaks"], list)
+              and all(d[k] == v for k, v in fresh.items()))
+    except (KeyError, TypeError, RegionOutOfRange):
+        return None
+    return d if ok else None
 
 
 def _capped(d: dict, key: str, cap: int) -> dict:
@@ -64,7 +83,7 @@ def _coverage(data: dict, cap: int) -> dict:
 
 
 def _map(sess: ImageSession) -> dict:
-    data = read_json(sess.store_dir / CACHE_NAME)
+    data = _cached_map(sess)
     if data is None:
         raise SessionError("no usable carve map for this session: call load first")
     return data
@@ -77,25 +96,25 @@ def _load_compute(image_path: str, layout_path: str | None,
     SESSIONS[sess.session_id] = sess
     cache = sess.store_dir / CACHE_NAME
     layout_cache = sess.store_dir / LAYOUT_NAME
-    data = read_json(cache)
-    used_cache = data is not None and data.get("scan_version") == scan.SCAN_VERSION
+    data = _cached_map(sess)
+    used_cache = data is not None
     if not used_cache:
         data = scan.scan_in_child(sess.image_path)
-        evidence = evidence or _known_layout(layout_cache)
+        if evidence is None and (stored := _known_layout(layout_cache)):
+            evidence = stored[0]
     if evidence is not None:
         m, found = layout.merge_carve_with_console(CarveMap.from_dict(data), evidence)
         data.update(m.to_dict())
         write_json(layout_cache, {**asdict(evidence), "disagreements": found})
     if evidence is not None or not used_cache:
         write_json(cache, data)
-    known = read_json(layout_cache)
-    found = known.pop("disagreements") if known else []
+    known, found = _known_layout(layout_cache) or (None, [])
     cap = limits.DEFAULT_MAX_REGIONS
     out = {"session": sess.session_id, "sha256": sess.sha256, "size": sess.size,
            "image_path": str(sess.image_path), "regions": data["regions"][:cap],
            "limit_applied": cap, "remaining": max(0, len(data["regions"]) - cap),
            "coverage": _coverage(data, cap), "entropy_peaks": data["entropy_peaks"],
-           "layout": _capped(known, "partitions", cap) if known else None,
+           "layout": _capped(asdict(known), "partitions", cap) if known else None,
            "disagreements": found, "map_source": "cache" if used_cache else "scan",
            "scratch_bytes": sess.scratch_bytes()}
     return _capped(out, "disagreements", cap)
@@ -119,9 +138,9 @@ def _session(session_id: str) -> ImageSession:
 
 def _status_compute(session_id: str) -> dict:
     sess = _session(session_id)
-    d = read_json(sess.store_dir / CACHE_NAME)
+    d = _cached_map(sess)
     records = [m for p in sorted(sess.store_dir.glob(f"{extract_mod.META_DIR}/*.json"))
-               if (m := read_json(p)) is not None]
+               if (m := extract_mod.read_record(p)) is not None]
     cap = limits.DEFAULT_MAX_REGIONS
     return _capped({
         "session": sess.session_id, "sha256": sess.sha256, "map_cached": d is not None,
@@ -246,14 +265,27 @@ def _file(base: Path, path: str) -> Path:
     return p
 
 
+def _grep_compute(session_id: str, pattern: str, **options) -> dict:
+    base = _extracted(session_id)
+    d = query.grep_with_timeout(base, pattern, **options)
+    # No hits in no files is not an answer about the image.
+    if not d["files_searched"]:
+        if options["glob"] is not None and query.files(base):
+            raise SessionError(f"no extracted file matches glob {options['glob']!r}: "
+                               "nothing was searched")
+        raise SessionError("nothing extracted in this session, so nothing was searched: "
+                           "grep reads extracted files only. Call extract first")
+    return d
+
+
 async def grep(session: str, pattern: str, glob: str | None = None,
                ignore_case: bool = False, max_hits: int | None = None) -> str:
     try:
-        d = await asyncio.to_thread(query.grep_with_timeout, _extracted(session), pattern,
+        d = await asyncio.to_thread(_grep_compute, session, pattern,
                                     glob=glob, ignore_case=ignore_case, max_hits=max_hits)
     except (SessionError, query.QueryError) as exc:
         return _err(str(exc))
-    return _ok(f"{len(d['hits']) + d['remaining']} hits", **d)
+    return _ok(f"{len(d['hits']) + d['remaining']} hits in {d['files_searched']} files", **d)
 
 
 async def read_file(session: str, path: str, from_line: int = 1,
@@ -359,16 +391,19 @@ def _versions_compute(session_id: str) -> dict:
     sess = _session(session_id)
     image = memoryview(sess.read_image())
     rows: list[dict] = []
-    for r in _map(sess)["regions"]:
+    regions_found = _map(sess)["regions"]
+    for r in regions_found:
         window = image[r["offset"]:r["offset"] + min(r["size"], limits.MAX_WINDOW)]
         rows += query.fingerprints(window, f"region:{r['region_id']}")
     base = _extracted(session_id)
-    for p in query.files(base):
+    found = query.files(base)
+    for p in found:
         rows += query.fingerprints(query.read_capped(p, limits.SCAN_FILE_CAP),
                                    f"extracted:{p.relative_to(base)}")
     cap = limits.DEFAULT_MAX_ENTRIES
     return {"versions": rows[:cap], "limit_applied": cap,
-            "remaining": max(0, len(rows) - cap)}
+            "remaining": max(0, len(rows) - cap),
+            "regions_searched": len(regions_found), "files_searched": len(found)}
 
 
 async def versions(session: str) -> str:
@@ -376,4 +411,5 @@ async def versions(session: str) -> str:
         d = await asyncio.to_thread(_versions_compute, session)
     except SessionError as exc:
         return _err(str(exc))
-    return _ok(f"{len(d['versions'])} version strings", **d)
+    return _ok(f"{len(d['versions'])} version strings in {d['regions_searched']} regions "
+               f"and {d['files_searched']} extracted files", **d)

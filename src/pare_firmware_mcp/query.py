@@ -16,6 +16,7 @@ from pathlib import Path
 from pare_firmware_mcp import limits
 
 CONTEXT_BYTES = 200
+CHUNK = 1 << 20
 
 
 class QueryError(Exception):
@@ -61,11 +62,12 @@ def grep(base: Path, pattern: str, *, glob: str | None = None,
     cap = clamp(max_hits, limits.DEFAULT_MAX_HITS, limits.MAX_HITS)
     hits: list[dict] = []
     cut: list[str] = []
-    total = 0
+    total = searched = 0
     for p in files(base):
         rel = str(p.relative_to(base))
         if glob is not None and not fnmatch(rel, glob):
             continue
+        searched += 1
         if p.stat().st_size > limits.SCAN_FILE_CAP:
             cut.append(rel)
         start = 0
@@ -81,27 +83,52 @@ def grep(base: Path, pattern: str, *, glob: str | None = None,
                                  "context": _context(line, m.start(), m.end())})
             start += len(line) + 1
     return {"hits": hits, "limit_applied": cap, "remaining": total - len(hits),
-            "ignore_case": ignore_case, "files_cut_at_cap": cut[:limits.DEFAULT_MAX_ENTRIES]}
+            "ignore_case": ignore_case, "files_searched": searched,
+            "files_cut_at_cap": cut[:limits.DEFAULT_MAX_ENTRIES]}
+
+
+def _skip_lines(f, count: int) -> None:
+    """Move f past count newlines, or to its end."""
+    while count > 0 and (chunk := f.read(CHUNK)):
+        found = chunk.count(b"\n")
+        if found < count:
+            count -= found
+            continue
+        at = -1
+        for _ in range(count):
+            at = chunk.index(b"\n", at + 1)
+        f.seek(at + 1 - len(chunk), 1)
+        return
+
+
+def _count_lines(f) -> int:
+    """Lines from f's position to its end."""
+    total, last = 0, b"\n"
+    while chunk := f.read(CHUNK):
+        total += chunk.count(b"\n")
+        last = chunk[-1:]
+    return total + (last != b"\n")
 
 
 def read_file(path: Path, from_line: int = 1, max_bytes: int | None = None) -> dict:
     """Whole lines from from_line that fit in max_bytes. A first line that does
-    not fit is cut, and truncated_at_byte says where."""
+    not fit is cut, and truncated_at_byte says where. Reads in chunks: a file
+    can be one line of many megabytes."""
     cap = clamp(max_bytes, limits.DEFAULT_MAX_BYTES, limits.MAX_BYTES)
-    out = b""
     cut_at = None
     remaining = 0
     with path.open("rb") as f:
-        for number, line in enumerate(f, 1):
-            if number < from_line:
-                continue
-            if remaining or cut_at is not None or len(out) + len(line) > cap:
-                if not out:
-                    out, cut_at = line[:cap], cap
-                else:
-                    remaining += 1
+        _skip_lines(f, from_line - 1)
+        start = f.tell()
+        out = f.read(cap + 1)
+        if len(out) > cap:
+            whole = out.rfind(b"\n", 0, cap) + 1
+            f.seek(start + whole)
+            remaining = _count_lines(f)
+            if whole:
+                out = out[:whole]
             else:
-                out += line
+                out, cut_at, remaining = out[:cap], cap, remaining - 1
     return {"text": out.decode("utf-8", "replace"), "from_line": from_line,
             "limit_applied": cap, "truncated": bool(remaining) or cut_at is not None,
             "remaining_lines": remaining, "truncated_at_byte": cut_at}

@@ -156,6 +156,16 @@ def _remove(path: Path) -> None:
         shutil.rmtree(path)
 
 
+_RECORD_KEYS = {"region_id", "offset", "size", "extract_version", "extractor",
+                "extractor_version", "findings", "total_bytes", "file_count", "tree"}
+
+
+def read_record(path: Path) -> dict | None:
+    """A finished extraction's record, or None when it is missing or damaged."""
+    d = read_json(path)
+    return d if d is not None and _RECORD_KEYS <= d.keys() else None
+
+
 def extract_region(sess, region: dict, caps: list[ToolInfo],
                    store_max_bytes: int) -> dict:
     with _LOCK:
@@ -172,7 +182,7 @@ def _extract(sess, region: dict, caps: list[ToolInfo], store_max_bytes: int) -> 
     # A region id does not state its range: a corrected layout can move it.
     identity = {"offset": region["offset"], "size": region["size"],
                 "extract_version": EXTRACT_VERSION}
-    known = read_json(record)
+    known = read_record(record)
     if known is not None and region_dir.is_dir() and \
             all(known.get(k) == v for k, v in identity.items()):
         return {**known, "reused": True}

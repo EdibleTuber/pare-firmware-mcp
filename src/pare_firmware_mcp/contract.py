@@ -47,7 +47,8 @@ TOOL_SPECS: list[ToolSpec] = [
              "its path. Pass expected_sha256 from the dump's descriptor: a "
              "mismatch is a named refusal, not a warning (spec §1). layout_path "
              "is an optional console capture holding the kernel's MTD table; "
-             "text that is not a partition table is refused. Returns "
+             "text that is not a partition table, or is over "
+             f"{limits.MAX_LAYOUT_BYTES} B, is refused. Returns "
              "identity, size, the deterministic region table (capped at "
              f"{limits.DEFAULT_MAX_REGIONS}) and coverage.",
              _in(image_path={"type": "string"},
@@ -89,7 +90,8 @@ TOOL_SPECS: list[ToolSpec] = [
     ToolSpec("grep", "low",
              "STATIC. Regex over the extracted files. CASE-SENSITIVE by default; "
              "pass ignore_case=true otherwise, and name which was used with any "
-             "count you report. A file larger than "
+             "count you report. files_searched says how many files were read; it is "
+             "refused when there are none. A file larger than "
              f"{limits.SCAN_FILE_CAP} B is searched up to that point and listed in "
              f"files_cut_at_cap. Stopped after {limits.GREP_TIMEOUT} s. Bounded: default {limits.DEFAULT_MAX_HITS} hits, "
              f"clamp {limits.MAX_HITS}, with limit_applied and remaining.",

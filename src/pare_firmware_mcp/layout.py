@@ -93,8 +93,8 @@ def merge_carve_with_console(m: CarveMap, ev: LayoutEvidence) -> tuple[CarveMap,
         found.append({"kind": "count", "declared": ev.declared_count,
                       "parsed": len(ev.partitions)})
     for n, p in enumerate(ev.partitions):
-        whole = p.name == "ALL" and p.start == 0
-        if p.end > m.image_size or (whole and p.end != m.image_size):
+        whole = p.name == "ALL"
+        if p.end > m.image_size or (whole and (p.start, p.end) != (0, m.image_size)):
             found.append({"kind": "capacity", "console": asdict(p),
                           "image_size": m.image_size})
         if whole or p.end > m.image_size:

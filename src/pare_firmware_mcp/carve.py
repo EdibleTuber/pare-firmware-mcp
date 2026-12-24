@@ -57,7 +57,9 @@ class CarveMap:
 
     @classmethod
     def from_dict(cls, d: dict) -> "CarveMap":
-        return cls(d["image_size"], [Region(**{**r, "evidence": tuple(r["evidence"])})
+        """Raises RegionOutOfRange, KeyError or TypeError on contents that
+        to_dict cannot have written."""
+        return cls(d["image_size"], [make_region(**r, image_size=d["image_size"])
                                      for r in d["regions"]])
 
     def overlap_pairs(self) -> list[tuple[str, str]]:

@@ -25,6 +25,7 @@ DEFAULT_MAX_LINES = 200           # grep context lines
 MAX_LINES = 2000
 
 GREP_TIMEOUT = 30                 # seconds; Python cannot interrupt a runaway regex
+MAX_LAYOUT_BYTES = 4 << 20        # a console log given as layout_path
 SCAN_TIMEOUT = 50                 # seconds, under the 60 s call timeout PARE uses; 32 MiB takes about 2
 SCAN_MEMORY = 4 << 30             # address space of the scan process
 SCAN_FILE_CAP = 16 << 20          # bytes of one file grep will scan before reporting `remaining`
