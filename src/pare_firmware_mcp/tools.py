@@ -230,8 +230,8 @@ def _carve_regions(sess: ImageSession) -> list[dict]:
 async def grep(session: str, pattern: str, glob: str | None = None,
                ignore_case: bool = False, max_hits: int | None = None) -> str:
     try:
-        d = await asyncio.to_thread(query.grep, _extracted(session), pattern, glob=glob,
-                                    ignore_case=ignore_case, max_hits=max_hits)
+        d = await asyncio.to_thread(query.grep_with_timeout, _extracted(session), pattern,
+                                    glob=glob, ignore_case=ignore_case, max_hits=max_hits)
     except (SessionError, query.QueryError) as exc:
         return _err(str(exc))
     return _ok(f"{len(d['hits']) + d['remaining']} hits", **d)

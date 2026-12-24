@@ -6,7 +6,10 @@ counts, hashes and short windows, never whole files (spec §4 rule 1).
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import subprocess
+import sys
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -138,3 +141,31 @@ def fingerprints(data: bytes, source: str) -> list[dict]:
     return [{"component": name, "version": _text(m.group(1)), "source": source,
              "offset": m.start()}
             for name, rx in VERSION_PATTERNS if (m := rx.search(data))]
+
+
+def grep_with_timeout(base: Path, pattern: str, **options) -> dict:
+    """grep in a child process, so that a pattern with runaway backtracking is
+    killed and does not hang the worker."""
+    request = json.dumps({"base": str(base), "pattern": pattern, **options})
+    try:
+        r = subprocess.run([sys.executable, "-I", "-m", "pare_firmware_mcp.query"],
+                           input=request, capture_output=True, text=True,
+                           timeout=limits.GREP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise QueryError(f"pattern {pattern!r} did not finish in {limits.GREP_TIMEOUT} s: "
+                         "simplify it, or narrow the files with glob") from None
+    if r.returncode != 0:
+        raise QueryError(f"grep failed: {r.stderr.strip()[-300:]}")
+    out = json.loads(r.stdout)
+    if "error" in out:
+        raise QueryError(out["error"])
+    return out
+
+
+if __name__ == "__main__":
+    request = json.load(sys.stdin)
+    try:
+        result = grep(Path(request.pop("base")), request.pop("pattern"), **request)
+    except QueryError as exc:
+        result = {"error": str(exc)}
+    json.dump(result, sys.stdout)

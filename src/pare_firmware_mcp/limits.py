@@ -24,6 +24,7 @@ MAX_STRINGS = 2000
 DEFAULT_MAX_LINES = 200           # grep context lines
 MAX_LINES = 2000
 
+GREP_TIMEOUT = 30                 # seconds; Python cannot interrupt a runaway regex
 SCAN_FILE_CAP = 16 << 20          # bytes of one file grep will scan before reporting `remaining`
 DEFAULT_WINDOW = 1 << 20          # strings windows over raw region bytes
 MAX_WINDOW = 8 << 20

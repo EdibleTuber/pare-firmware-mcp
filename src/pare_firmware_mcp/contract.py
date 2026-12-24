@@ -89,7 +89,7 @@ TOOL_SPECS: list[ToolSpec] = [
              "pass ignore_case=true otherwise, and name which was used with any "
              "count you report. A file larger than "
              f"{limits.SCAN_FILE_CAP} B is searched up to that point and listed in "
-             f"files_cut_at_cap. Bounded: default {limits.DEFAULT_MAX_HITS} hits, "
+             f"files_cut_at_cap. Stopped after {limits.GREP_TIMEOUT} s. Bounded: default {limits.DEFAULT_MAX_HITS} hits, "
              f"clamp {limits.MAX_HITS}, with limit_applied and remaining.",
              _in(session={"type": "string"}, pattern={"type": "string"},
                  glob={"type": "string"}, ignore_case={"type": "boolean"},

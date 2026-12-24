@@ -97,7 +97,8 @@ def test_context_stays_bounded_on_binary_lines():
 
 def test_grep_names_the_files_it_did_not_scan_to_the_end(monkeypatch):
     monkeypatch.setattr(query.limits, "SCAN_FILE_CAP", 30)
-    out = json.loads(asyncio_run(tools.grep(_sess(tools), "nothing")))
+    base = tools.SESSIONS[_sess(tools)].store_dir / "extracted"
+    out = query.grep(base, "nothing")
     assert out["files_cut_at_cap"] == ["seed/app.txt"]
 
 
@@ -142,3 +143,12 @@ def test_hash_is_bounded_and_a_directory_reaches_the_rest(monkeypatch):
     out = json.loads(asyncio_run(tools.hash(_sess(tools), "seed", max_entries=5)))
     assert [e["path"] for e in out["entries"]] == ["seed/app.txt", "seed/quiet.txt"]
     assert out["limit_applied"] == 5 and out["remaining"] == 0
+
+
+def test_a_runaway_regex_is_stopped_and_named(monkeypatch):
+    # re cannot be interrupted, so without a child process this hangs the worker.
+    monkeypatch.setattr(tools.limits, "GREP_TIMEOUT", 1, raising=False)
+    tree = tools.SESSIONS[_sess(tools)].store_dir / "extracted/seed"
+    (tree / "a.txt").write_bytes(b"a" * 60 + b"!")
+    out = json.loads(asyncio_run(tools.grep(_sess(tools), "(a+)+$")))
+    assert "did not finish in 1 s" in out["error"]
