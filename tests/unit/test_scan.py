@@ -43,3 +43,66 @@ def test_profile_blocks_cover_the_data_exactly():
     data = _rand(10000)
     prof = scan.entropy_profile(data, block=4096)
     assert sum(b["size"] for b in prof) == 10000
+
+
+import lzma, struct
+from pathlib import Path
+
+from pare_firmware_mcp import carve, scan
+from tests.fixtures import synth
+
+
+def _scan(tmp_path):
+    img = tmp_path / "synth.bin"
+    img.write_bytes(synth.build_image())
+    m, profile = scan.scan_image(img)
+    return m, img.read_bytes(), profile
+
+
+def test_every_claimed_structure_in_the_corpus_is_found(tmp_path):
+    m, data, _ = _scan(tmp_path)
+    kinds = {(r.kind, r.name) for r in m.regions}
+    assert ("padding", "erase-run") in kinds
+    assert ("filesystem", "squashfs") in kinds
+    assert ("filesystem", "jffs2") in kinds
+    assert ("container", "lzma-alone") in kinds
+    assert ("container", "gzip") in kinds
+    assert ("container", "7z") in kinds
+    assert sum(1 for r in m.regions if r.kind == "header" and r.name == "uimage") == 2
+    # The corpus ends with a gzip false positive: only the real member counts.
+    assert sum(1 for r in m.regions if r.name == "gzip") == 1
+
+
+def test_truncated_superblock_is_reported_truncated_not_absent(tmp_path):
+    m, data, _ = _scan(tmp_path)
+    trunc = [r for r in m.regions if r.kind == "filesystem" and r.name == "squashfs-truncated"]
+    assert trunc and trunc[0].evidence[0].startswith("squashfs superblock truncated")
+
+
+def test_crc_broken_jffs2_node_is_low_confidence_and_named(tmp_path):
+    m, data, _ = _scan(tmp_path)
+    jnodes = [r for r in m.regions if r.kind == "filesystem" and r.name == "jffs2-node"]
+    assert any(r.confidence == "low" and any("hdr_crc" in e for e in r.evidence)
+               for r in jnodes)
+
+
+def test_crc_broken_uimage_is_named(tmp_path):
+    m, data, _ = _scan(tmp_path)
+    uimgs = [r for r in m.regions if r.name == "uimage"]
+    bad = [r for r in uimgs if r.confidence == "low"]
+    assert len(bad) == 1 and any("data CRC" in e for e in bad[0].evidence)
+
+
+def test_coverage_arithmetic_sums_to_the_byte_count_exactly(tmp_path):
+    m, data, _ = _scan(tmp_path)
+    c = m.coverage()
+    assert c["image_size"] == len(data)
+    assert c["explained"] + c["gap_bytes"] == len(data)
+
+
+def test_nothing_inferred_is_claimed_as_exact(tmp_path):
+    # "exact" is reserved for console evidence (Phase 3). Inference tops out
+    # at "high" (verified containers) or "inferred"/"low".
+    m, _, _ = _scan(tmp_path)
+    assert all(r.confidence != "exact" for r in m.regions)
+    assert all(r.provenance == "inference" for r in m.regions)
