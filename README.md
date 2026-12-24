@@ -12,6 +12,8 @@ read-only; a copy is verified by sha256 before analysis begins.
 | `load` | low | result |
 | `status` | low | result |
 | `regions` | low | result |
+| `extract` | medium | result |
+| `tree` | low | result |
 
 Phase 4 (candidate build) adds `plan` and `candidate`, both medium. See
 `docs/superpowers/specs/2026-12-23-pare-firmware-mcp-design.md`.

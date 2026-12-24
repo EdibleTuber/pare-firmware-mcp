@@ -12,7 +12,7 @@ from pare_worker_kit import PRODUCES_RESULT, VALID_RISK_TIERS
 from pare_firmware_mcp.contract import CONTRACT_VERSION, TOOL_SPECS
 from pare_firmware_mcp import limits
 
-EXPECTED = {"load", "status", "regions"}
+EXPECTED = {"load", "status", "regions", "extract", "tree"}
 ALLOWED_IMPORT_ROOTS = {"__future__", "dataclasses", "typing",
                         "pare_worker_kit", "pare_firmware_mcp"}
 
@@ -34,10 +34,9 @@ def test_every_tool_advertises_a_valid_tier_and_produces_result():
         assert spec.produces == PRODUCES_RESULT, spec.name
 
 
-def test_phase_1_is_all_low():
-    # Spec §4/§5: this worker has nothing above low until Phase 4.
+def test_read_tools_are_low_and_extract_is_medium():
     for spec in TOOL_SPECS:
-        assert spec.risk_tier == "low", spec.name
+        assert spec.risk_tier == ("medium" if spec.name == "extract" else "low"), spec.name
 
 
 def test_the_contract_imports_only_the_allow_list():

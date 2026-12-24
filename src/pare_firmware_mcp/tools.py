@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 
+from pare_firmware_mcp import extract as extract_mod
 from pare_firmware_mcp import limits, probe, scan
 from pare_firmware_mcp.session import ImageSession, SessionError, SessionStore
 
@@ -75,6 +77,11 @@ def _status_compute(session_id: str) -> dict:
             "coverage": d["coverage"] if d else None,
             "scratch_bytes": sess.scratch_bytes(),
             "scratch_limit": STORE.max_bytes,
+            "extracted": [{"region_id": m["region_id"], "extractor": m["extractor"],
+                           "extractor_version": m["extractor_version"],
+                           "total_bytes": m["total_bytes"], "path": m["region_id"]}
+                          for m in map(json.loads, (p.read_text() for p in sorted(
+                              sess.store_dir.glob("extracted/*/extract.json"))))],
             "capabilities": [vars(t) for t in probe.probe()]}
 
 
@@ -108,3 +115,70 @@ async def regions(session: str, region_id: str | None = None,
     cap = max(1, min(max_regions or limits.DEFAULT_MAX_REGIONS, limits.MAX_REGIONS))
     return _ok(f"{len(rs)} regions", regions=rs[:cap], limit_applied=cap,
                remaining=max(0, len(rs) - cap), coverage=d["coverage"])
+
+
+def _region(sess: ImageSession, region_id: str) -> dict:
+    cache = sess.store_dir / CACHE_NAME
+    if not cache.is_file():
+        raise SessionError("no carve map for this session yet: call load first")
+    for r in json.loads(cache.read_text())["regions"]:
+        if r["region_id"] == region_id:
+            return r
+    raise SessionError(f"no region {region_id!r} in this session's map")
+
+
+def _extract_compute(session_id: str, region_id: str) -> dict:
+    sess = _session(session_id)
+    region = _region(sess, region_id)
+    return extract_mod.extract_region(sess, region, probe.probe(), STORE.max_bytes)
+
+
+async def extract(session: str, region_id: str) -> str:
+    try:
+        meta = await asyncio.to_thread(_extract_compute, session, region_id)
+    except (SessionError, extract_mod.ExtractError) as exc:
+        return _err(str(exc))
+    shown = meta["tree"][:limits.DEFAULT_MAX_ENTRIES]
+    return _ok(f"extracted region {region_id}: {meta['file_count']} files, "
+               f"{meta['total_bytes']} B, reused={meta['reused']}",
+               **{**meta, "tree": shown,
+                  "limit_applied": limits.DEFAULT_MAX_ENTRIES,
+                  "remaining": len(meta["tree"]) - len(shown)})
+
+
+def _inside(base: Path, path: str) -> Path:
+    """path under base, or a named refusal. Resolving also refuses a symlink in
+    an extracted rootfs that points at the host."""
+    p = (base / path.lstrip("/")).resolve()
+    if not p.is_relative_to(base.resolve()):
+        raise SessionError(f"path {path!r} is outside the extracted tree")
+    return p
+
+
+def _tree_compute(session_id: str, path: str | None, depth: int | None,
+                  max_entries: int | None) -> dict:
+    base = (_session(session_id).store_dir / "extracted").resolve()
+    root = _inside(base, path) if path else base
+    if not root.is_dir():
+        raise SessionError(f"nothing extracted at {path or '/'}")
+    cap = max(1, min(max_entries or limits.DEFAULT_MAX_ENTRIES, limits.MAX_ENTRIES))
+    maxdepth = depth or 4
+    entries, total = [], 0
+    for p in sorted(root.rglob("*")):
+        if len(p.relative_to(root).parts) > maxdepth:
+            continue
+        total += 1
+        if len(entries) < cap:
+            kind = "symlink" if p.is_symlink() else "dir" if p.is_dir() else "file"
+            entries.append({"path": str(p.relative_to(base)), "kind": kind,
+                            "size": p.lstat().st_size})
+    return {"entries": entries, "limit_applied": cap, "remaining": total - len(entries)}
+
+
+async def tree(session: str, path: str | None = None,
+               depth: int | None = None, max_entries: int | None = None) -> str:
+    try:
+        d = await asyncio.to_thread(_tree_compute, session, path, depth, max_entries)
+    except SessionError as exc:
+        return _err(str(exc))
+    return _ok("extracted tree", **d)
