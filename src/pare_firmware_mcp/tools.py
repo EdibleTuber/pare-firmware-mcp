@@ -11,15 +11,19 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from dataclasses import asdict
 from pathlib import Path
 
 from pare_firmware_mcp import extract as extract_mod
-from pare_firmware_mcp import limits, probe, query, scan
+from pare_firmware_mcp import layout, limits, probe, query, scan
+from pare_firmware_mcp.carve import CarveMap
 from pare_firmware_mcp.session import ImageSession, SessionError, SessionStore
 
 STORE = SessionStore.from_config()
 SESSIONS: dict[str, ImageSession] = {}
 CACHE_NAME = "carve.json"
+LAYOUT_NAME = "layout.json"
+MAX_LAYOUT_BYTES = 4 << 20
 
 
 def _ok(summary: str, **kw) -> str:
@@ -30,10 +34,22 @@ def _err(message: str) -> str:
     return json.dumps({"summary": message, "error": message})
 
 
-def _load_compute(image_path: str, expected_sha256: str | None) -> dict:
+def _read_layout(layout_path: str) -> layout.LayoutEvidence:
+    p = Path(layout_path)
+    if not p.is_file():
+        raise SessionError(f"no such layout file: {p}")
+    with p.open("rb") as f:
+        text = f.read(MAX_LAYOUT_BYTES).decode("utf-8", "replace")
+    return layout.parse_console_layout(text)
+
+
+def _load_compute(image_path: str, layout_path: str | None,
+                  expected_sha256: str | None) -> dict:
+    evidence = _read_layout(layout_path) if layout_path else None
     sess = STORE.open(image_path, expected_sha256=expected_sha256)
     SESSIONS[sess.session_id] = sess
     cache = sess.store_dir / CACHE_NAME
+    layout_cache = sess.store_dir / LAYOUT_NAME
     used_cache = cache.is_file()
     if used_cache:
         data = json.loads(cache.read_text())
@@ -41,18 +57,26 @@ def _load_compute(image_path: str, expected_sha256: str | None) -> dict:
         m, profile = scan.scan_image(sess.image_path)
         data = m.to_dict()
         data["entropy_peaks"] = scan.entropy_peaks(profile, max_peaks=20)
+    if evidence is not None:
+        m, found = layout.merge_carve_with_console(CarveMap.from_dict(data), evidence)
+        data.update(m.to_dict())
+        layout_cache.write_text(json.dumps({**asdict(evidence), "disagreements": found}))
+    if evidence is not None or not used_cache:
         cache.write_text(json.dumps(data))
+    known = json.loads(layout_cache.read_text()) if layout_cache.is_file() else None
     return {"session": sess.session_id, "sha256": sess.sha256, "size": sess.size,
             "image_path": str(sess.image_path), "regions": data["regions"],
             "coverage": data["coverage"], "entropy_peaks": data["entropy_peaks"],
+            "layout": known, "disagreements": known["disagreements"] if known else [],
             "map_source": "cache" if used_cache else "scan",
             "scratch_bytes": sess.scratch_bytes()}
 
 
-async def load(image_path: str, expected_sha256: str | None = None) -> str:
+async def load(image_path: str, layout_path: str | None = None,
+               expected_sha256: str | None = None) -> str:
     try:
-        d = await asyncio.to_thread(_load_compute, image_path, expected_sha256)
-    except SessionError as exc:
+        d = await asyncio.to_thread(_load_compute, image_path, layout_path, expected_sha256)
+    except (SessionError, layout.NotAPartitionTable) as exc:
         return _err(str(exc))
     capped = d["regions"][:limits.DEFAULT_MAX_REGIONS]
     return _ok(f"loaded {d['size']} B image, identity {d['sha256'][:16]}…",

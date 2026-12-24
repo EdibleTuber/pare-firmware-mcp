@@ -45,15 +45,18 @@ TOOL_SPECS: list[ToolSpec] = [
              "STATIC (reads a local file; no device, no target, no flash). "
              "Open a firmware dump by path; its identity is its sha256, never "
              "its path. Pass expected_sha256 from the dump's descriptor: a "
-             "mismatch is a named refusal, not a warning (spec §1). Returns "
+             "mismatch is a named refusal, not a warning (spec §1). layout_path "
+             "is an optional console capture holding the kernel's MTD table; "
+             "text that is not a partition table is refused. Returns "
              "identity, size, the deterministic region table (capped at "
              f"{limits.DEFAULT_MAX_REGIONS}) and coverage.",
              _in(image_path={"type": "string"},
+                 layout_path={"type": "string"},
                  expected_sha256={"type": "string"})),
     ToolSpec("status", "low",
              "STATIC. What is already computed for this session: is the carve "
              "map cached, which regions are extracted and where, scratch bytes "
-             "held against the quota. Phase 2 adds the capability probe here.",
+             "held against the quota, and which external extractors this host has.",
              _in(session={"type": "string"})),
     ToolSpec("regions", "low",
              "STATIC. The carve map, or one region with its evidence. Regions "

@@ -83,3 +83,67 @@ def test_handler_parameters_match_the_contract():
     for spec in TOOL_SPECS:
         params = set(inspect.signature(getattr(tools, spec.name)).parameters)
         assert params == set(spec.input_schema["properties"]), spec.name
+
+
+# Sized for the corpus image. Its sound uImage starts at 0x10000 and ends past
+# 0x10800, so the Bootloader/Kernel edge falls inside it.
+SMALL_LAYOUT = """\
+Creating 3 MTD partitions on "raspi":
+0x000000000000-0x000000010800 : "Bootloader"
+0x000000010800-0x000000020000 : "Kernel/A"
+0x000000020000-0x000002000000 : "Data"
+"""
+
+
+def _log(tmp_path, text):
+    p = tmp_path / "console.log"
+    p.write_text(text)
+    return str(p)
+
+
+async def test_load_accepts_layout_and_marks_console_regions_exact(store, image, tmp_path):
+    out = json.loads(await tools.load(str(image), layout_path=_log(tmp_path, SMALL_LAYOUT)))
+    console = [r for r in out["regions"] if r["provenance"] == "console"]
+    # Data runs past the image end: reported, never made a region.
+    assert [r["region_id"] for r in console] == ["c00_Bootloader", "c01_Kernel_A"]
+    assert all(r["confidence"] == "exact" for r in console)
+    assert [p["name"] for p in out["layout"]["partitions"]] == ["Bootloader", "Kernel/A", "Data"]
+    assert out["coverage"]["explained"] + out["coverage"]["gap_bytes"] == out["size"]
+
+
+async def test_partition_edge_inside_a_structure_is_a_disagreement(store, image, tmp_path):
+    out = json.loads(await tools.load(str(image), layout_path=_log(tmp_path, SMALL_LAYOUT)))
+    ds = [d for d in out["disagreements"] if d["kind"] == "boundary"]
+    assert {(d["console"]["name"], d["inferred"]["name"]) for d in ds} == \
+        {("Bootloader", "uimage"), ("Kernel/A", "uimage")}      # both records kept
+
+
+async def test_layout_can_be_added_to_an_already_loaded_image(store, image, tmp_path):
+    first = json.loads(await tools.load(str(image)))
+    assert first["disagreements"] == [] and first["layout"] is None
+    log = _log(tmp_path, SMALL_LAYOUT)
+    a = json.loads(await tools.load(str(image), layout_path=log))
+    b = json.loads(await tools.load(str(image), layout_path=log))
+    assert a["regions"] == b["regions"]             # merged once, not twice
+
+
+async def test_capacity_disagreement_names_both_numbers(store, tmp_path):
+    small = tmp_path / "1mb.bin"
+    small.write_bytes(b"\xff" * (1 << 20))          # a wrong read, by size
+    log = _log(tmp_path, synth.LAYOUT_LOG_TEXT)     # ALL 0x0-0x2000000
+    out = json.loads(await tools.load(str(small), layout_path=log))
+    assert out["disagreements"] == [{
+        "kind": "capacity", "console": {"name": "ALL", "start": 0, "end": 0x2000000},
+        "image_size": 1 << 20}]
+
+
+async def test_declared_count_mismatch_is_reported(store, image, tmp_path):
+    text = SMALL_LAYOUT.replace("Creating 3", "Creating 9")
+    out = json.loads(await tools.load(str(image), layout_path=_log(tmp_path, text)))
+    assert {"kind": "count", "declared": 9, "parsed": 3} in out["disagreements"]
+
+
+async def test_bad_layout_text_is_a_named_refusal(store, image, tmp_path):
+    log = _log(tmp_path, "no partitions here, just vibes")
+    out = json.loads(await tools.load(str(image), layout_path=log))
+    assert "not a partition table" in out["error"]
