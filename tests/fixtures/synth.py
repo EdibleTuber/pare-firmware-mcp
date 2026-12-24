@@ -82,3 +82,38 @@ def squashfs_block(bytes_used: int = 96) -> bytes:
     struct.pack_into("<HH", sb, 28, 4, 0)                     # version 4.0
     struct.pack_into("<Q", sb, 40, bytes_used)
     return bytes(sb)
+
+
+def dirent(name: str, ino: int, version: int, *, pino: int = 1, dtype: int = 8) -> bytes:
+    raw = name.encode()
+    head = struct.pack("<HHI", jffs2.MAGIC, jffs2.TYPE_DIRENT, 40 + len(raw))
+    head += struct.pack("<I", jffs2.crc32(head))
+    head += struct.pack("<IIIIBB2x", pino, version, ino, 0, len(raw), dtype)
+    n = head + struct.pack("<II", jffs2.crc32(head), jffs2.crc32(raw)) + raw
+    return n + b"\xff" * (-len(n) % 4)
+
+
+def inode(ino: int, version: int, data: bytes, *, offset: int = 0,
+          isize: int | None = None, compr: int = 0) -> bytes:
+    raw = zlib.compress(data) if compr == jffs2.COMPR_ZLIB else data
+    head = struct.pack("<HHI", jffs2.MAGIC, jffs2.TYPE_INODE, 68 + len(raw))
+    head += struct.pack("<I", jffs2.crc32(head))
+    head += struct.pack("<IIIHHIIIIIII", ino, version, 0o100644, 0, 0,
+                        offset + len(data) if isize is None else isize,
+                        0, 0, 0, offset, len(raw), len(data))
+    head += struct.pack("<BBH", compr, compr, 0)
+    n = head + struct.pack("<II", jffs2.crc32(raw), jffs2.crc32(head)) + raw
+    return n + b"\xff" * (-len(n) % 4)
+
+
+def jffs2_fs() -> bytes:
+    return b"".join([
+        jffs2_node(jffs2.TYPE_CLEANMARKER, 12),
+        dirent("plain.cfg", 2, 1), inode(2, 1, b"AAA\n"),
+        dirent("zlib.cfg", 3, 2), inode(3, 1, b"BBB " * 100, compr=jffs2.COMPR_ZLIB),
+        dirent("rewritten.cfg", 4, 3), inode(4, 1, b"old contents"),
+        inode(4, 2, b"new", isize=3),                       # later version truncates
+        dirent("etc", 5, 4, dtype=4), dirent("in.cfg", 6, 1, pino=5), inode(6, 1, b"nested"),
+        dirent("deleted.cfg", 7, 5), inode(7, 1, b"gone"), dirent("deleted.cfg", 0, 6),
+        dirent("ghost.cfg", 8, 7),                          # no inode 8 anywhere
+    ])

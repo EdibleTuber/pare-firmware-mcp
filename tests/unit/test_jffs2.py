@@ -50,3 +50,49 @@ def test_cleanmarker_alignment_names_the_erase_size():
     assert len(nodes) == 3
     assert jffs2.erase_size_evidence(nodes) == 0x10000
     assert jffs2.extent(data, nodes, len(data)) == len(data)
+
+
+import asyncio
+import json
+
+from pare_firmware_mcp import session, tools
+from tests.fixtures import synth
+
+FILES = {"/plain.cfg": b"AAA\n", "/zlib.cfg": b"BBB " * 100,
+         "/rewritten.cfg": b"new", "/etc/in.cfg": b"nested"}
+
+
+def test_read_files_reassembles_names_contents_and_versions():
+    data = synth.jffs2_fs()
+    files, findings = jffs2.read_files(data, 0, len(data))
+    assert dict(files) == FILES                    # deleted.cfg and ghost.cfg absent
+    assert findings == ["dirent /ghost.cfg v7: no inode 8"]
+
+
+def test_data_nodes_are_applied_at_their_offsets():
+    data = (synth.dirent("a", 2, 1) + synth.inode(2, 1, b"0123456789")
+            + synth.inode(2, 2, b"XY", offset=4, isize=10))
+    files, _ = jffs2.read_files(data, 0, len(data))
+    assert files == [("/a", b"0123XY6789")]
+
+
+def test_corrupt_data_is_a_finding_not_content():
+    good = synth.dirent("a", 2, 1) + synth.inode(2, 1, b"0123456789")
+    data = good.replace(b"0123456789", b"0123456780")
+    files, findings = jffs2.read_files(data, 0, len(data))
+    assert files == []
+    assert any("CRC mismatch" in f for f in findings)
+
+
+def test_extract_dispatches_jffs2_regions_to_the_own_reader(tmp_path, monkeypatch):
+    monkeypatch.setenv("PARE_FW_STORE", str(tmp_path / "store"))
+    tools.STORE = session.SessionStore.from_config()
+    tools.SESSIONS = {}
+    img = tmp_path / "fs.bin"
+    img.write_bytes(synth.jffs2_fs())
+    out = json.loads(asyncio.run(tools.load(str(img))))
+    (r,) = [r for r in out["regions"] if r["name"] == "jffs2"]
+    res = json.loads(asyncio.run(tools.extract(out["session"], r["region_id"])))
+    assert res["extractor"] == "pare-firmware-mcp own JFFS2 reader"
+    assert {f["path"] for f in res["tree"]} == {n.lstrip("/") for n in FILES}
+    assert any("ghost.cfg" in f for f in res["findings"])

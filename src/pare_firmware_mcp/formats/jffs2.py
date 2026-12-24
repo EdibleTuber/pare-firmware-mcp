@@ -91,3 +91,96 @@ def extent(data: bytes, nodes: list[Node], end: int) -> int:
         if block_end <= end and _NOT_FF.search(data, stop, block_end) is None:
             stop = block_end
     return stop - start
+
+
+ROOT_INO = 1
+DT_DIR, DT_REG = 4, 8
+COMPR_NONE, COMPR_ZERO, COMPR_ZLIB = 0, 1, 6
+MAX_FILE = 64 << 20                # isize above this is refused, not allocated
+_DIRENT = struct.Struct("<IIIIBB2xII")          # from +12; name at +40
+_INODE = struct.Struct("<IIIHHIIIIIIIBBHII")    # from +12; data at +68
+
+
+def read_files(data: bytes, start: int, end: int) -> tuple[list[tuple[str, bytes]], list[str]]:
+    """Reassemble regular files. Returns (files sorted by path, findings)."""
+    findings: list[str] = []
+    names: dict[tuple[int, bytes], tuple[int, int, int]] = {}   # (pino, name) -> version, ino, type
+    writes: dict[int, list[tuple]] = {}
+    for node in walk_nodes(data, start, end):
+        at = node.offset
+        if not node.hdr_crc_ok:
+            findings.append(f"node at 0x{at:x}: hdr_crc mismatch, skipped")
+            continue
+        if node.obsolete:
+            continue
+        if node.nodetype == TYPE_DIRENT:
+            pino, version, ino, _mctime, nsize, dtype, node_crc, name_crc = \
+                _DIRENT.unpack_from(data, at + 12)
+            name = data[at + 40:at + 40 + nsize]
+            if crc32(data[at:at + 32]) != node_crc or crc32(name) != name_crc:
+                findings.append(f"dirent at 0x{at:x}: CRC mismatch, skipped")
+                continue
+            if version > names.get((pino, name), (-1,))[0]:
+                names[pino, name] = (version, ino, dtype)
+        elif node.nodetype == TYPE_INODE:
+            (ino, version, _mode, _uid, _gid, isize, _at, _mt, _ct, offset, csize,
+             dsize, compr, _uc, _flags, data_crc, node_crc) = _INODE.unpack_from(data, at + 12)
+            raw = data[at + 68:at + 68 + csize]
+            if crc32(data[at:at + 60]) != node_crc or crc32(raw) != data_crc:
+                findings.append(f"inode {ino} v{version} at 0x{at:x}: CRC mismatch, skipped")
+                continue
+            writes.setdefault(ino, []).append((version, offset, isize, dsize, compr, raw))
+
+    dirs = {ino: (pino, name) for (pino, name), (_v, ino, t) in names.items() if t == DT_DIR}
+
+    def path_of(pino: int, name: bytes) -> str:
+        parts, seen = [name], set()
+        while pino != ROOT_INO and pino in dirs and pino not in seen:
+            seen.add(pino)
+            pino, parent = dirs[pino]
+            parts.append(parent)
+        prefix = "/" if pino == ROOT_INO else f"/orphan-{pino}/"
+        return prefix + "/".join(p.decode("utf-8", "replace") for p in reversed(parts))
+
+    files: list[tuple[str, bytes]] = []
+    for (pino, name), (version, ino, dtype) in names.items():
+        if ino == 0 or dtype == DT_DIR:            # ino 0 records a deletion
+            continue
+        path = path_of(pino, name)
+        if dtype != DT_REG:
+            findings.append(f"{path}: dirent type {dtype} is not a regular file, skipped")
+        elif ino not in writes:
+            findings.append(f"dirent {path} v{version}: no inode {ino}")
+        else:
+            try:
+                files.append((path, _assemble(writes[ino])))
+            except ValueError as exc:
+                findings.append(f"{path}: {exc}")
+    return sorted(files), findings
+
+
+def _assemble(writes: list[tuple]) -> bytes:
+    """Apply an inode's data nodes in version order, as the kernel does."""
+    buf = bytearray()
+    for version, offset, isize, dsize, compr, raw in sorted(writes, key=lambda x: x[0]):
+        if max(isize, offset + dsize) > MAX_FILE:
+            raise ValueError(f"v{version} states a size above {MAX_FILE} B")
+        if compr == COMPR_NONE:
+            chunk = raw
+        elif compr == COMPR_ZERO:
+            chunk = bytes(dsize)
+        elif compr == COMPR_ZLIB:
+            try:
+                chunk = zlib.decompressobj().decompress(raw, dsize)
+            except zlib.error as exc:
+                raise ValueError(f"v{version} zlib data does not decode: {exc}") from None
+        else:
+            raise ValueError(f"v{version} uses unsupported compression {compr}")
+        if len(chunk) != dsize:
+            raise ValueError(f"v{version} decoded to {len(chunk)} B, expected {dsize}")
+        if len(buf) < offset:
+            buf.extend(bytes(offset - len(buf)))
+        buf[offset:offset + dsize] = chunk
+        del buf[isize:]
+        buf.extend(bytes(isize - len(buf)))
+    return bytes(buf)
