@@ -280,3 +280,51 @@ async def strings(session: str, region_id: str | None = None, path: str | None =
     except SessionError as exc:
         return _err(str(exc))
     return _ok(f"{len(d['strings'])} strings", **d)
+
+
+def _entropy_compute(session_id: str, region_id: str | None,
+                     max_blocks: int | None) -> dict:
+    sess = _session(session_id)
+    data, start = sess.read_image(), 0
+    if region_id is not None:
+        r = _region(sess, region_id)
+        start = r["offset"]
+        data = data[start:start + r["size"]]
+    profile = scan.entropy_profile(data)
+    cap = query.clamp(max_blocks, limits.DEFAULT_MAX_ENTRIES, limits.MAX_ENTRIES)
+    return {"start": start, "blocks": profile[:cap],
+            "peaks": scan.entropy_peaks(profile, max_peaks=20),
+            "limit_applied": cap, "remaining": max(0, len(profile) - cap)}
+
+
+async def entropy(session: str, region_id: str | None = None,
+                  max_blocks: int | None = None) -> str:
+    try:
+        d = await asyncio.to_thread(_entropy_compute, session, region_id, max_blocks)
+    except SessionError as exc:
+        return _err(str(exc))
+    return _ok("entropy in bits per byte; offsets count from start", **d)
+
+
+def _versions_compute(session_id: str) -> dict:
+    sess = _session(session_id)
+    image = memoryview(sess.read_image())
+    rows: list[dict] = []
+    for r in _carve_regions(sess):
+        window = image[r["offset"]:r["offset"] + min(r["size"], limits.MAX_WINDOW)]
+        rows += query.fingerprints(window, f"region:{r['region_id']}")
+    base = _extracted(session_id)
+    for p in query.files(base):
+        rows += query.fingerprints(query.read_capped(p, limits.SCAN_FILE_CAP),
+                                   f"extracted:{p.relative_to(base)}")
+    cap = limits.DEFAULT_MAX_ENTRIES
+    return {"versions": rows[:cap], "limit_applied": cap,
+            "remaining": max(0, len(rows) - cap)}
+
+
+async def versions(session: str) -> str:
+    try:
+        d = await asyncio.to_thread(_versions_compute, session)
+    except SessionError as exc:
+        return _err(str(exc))
+    return _ok(f"{len(d['versions'])} version strings", **d)

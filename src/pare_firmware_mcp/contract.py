@@ -112,6 +112,20 @@ TOOL_SPECS: list[ToolSpec] = [
              _in(session={"type": "string"}, region_id={"type": "string"},
                  path={"type": "string"}, offset={"type": "integer"},
                  max_strings={"type": "integer"})),
+    ToolSpec("entropy", "low",
+             "STATIC. Shannon entropy per 4096 B block of one region, or of the "
+             "whole image, and the highest blocks as peaks. Bounded: default "
+             f"{limits.DEFAULT_MAX_ENTRIES} blocks, clamp {limits.MAX_ENTRIES}, "
+             "with limit_applied and remaining.",
+             _in(session={"type": "string"}, region_id={"type": "string"},
+                 max_blocks={"type": "integer"})),
+    ToolSpec("versions", "low",
+             "STATIC. Kernel, U-Boot, busybox and openssl version strings, with "
+             f"the region (first {limits.MAX_WINDOW} B) or extracted file (first "
+             f"{limits.SCAN_FILE_CAP} B) each came from. Compressed regions must be "
+             f"extracted first. Up to {limits.DEFAULT_MAX_ENTRIES} rows, with "
+             "limit_applied and remaining.",
+             _in(session={"type": "string"})),
 ]
 
 

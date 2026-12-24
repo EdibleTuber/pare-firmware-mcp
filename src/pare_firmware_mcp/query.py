@@ -123,3 +123,18 @@ def strings(data: bytes, *, base_offset: int = 0, min_len: int = 4,
         if len(rows) < cap:
             rows.append({"offset": base_offset + m.start(), "string": _text(m.group())})
     return {"strings": rows, "limit_applied": cap, "remaining": total - len(rows)}
+
+
+VERSION_PATTERNS = [
+    ("kernel", re.compile(rb"Linux version (\S+)")),
+    ("uboot", re.compile(rb"U-Boot (\d+\.\d+[\w.]*)")),
+    ("busybox", re.compile(rb"BusyBox v(\d+[.\d]*)")),
+    ("openssl", re.compile(rb"OpenSSL (\d+\.\d+\.\d+[a-z]?)")),
+]
+
+
+def fingerprints(data: bytes, source: str) -> list[dict]:
+    """The first match of each component in data."""
+    return [{"component": name, "version": _text(m.group(1)), "source": source,
+             "offset": m.start()}
+            for name, rx in VERSION_PATTERNS if (m := rx.search(data))]

@@ -13,7 +13,7 @@ from pare_firmware_mcp.contract import CONTRACT_VERSION, TOOL_SPECS
 from pare_firmware_mcp import limits
 
 EXPECTED = {"load", "status", "regions", "extract", "tree",
-            "grep", "read_file", "hash", "strings"}
+            "grep", "read_file", "hash", "strings", "entropy", "versions"}
 ALLOWED_IMPORT_ROOTS = {"__future__", "dataclasses", "typing",
                         "pare_worker_kit", "pare_firmware_mcp"}
 
