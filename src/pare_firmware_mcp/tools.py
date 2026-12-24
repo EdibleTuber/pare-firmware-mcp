@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 
-from pare_firmware_mcp import limits, scan
+from pare_firmware_mcp import limits, probe, scan
 from pare_firmware_mcp.session import ImageSession, SessionError, SessionStore
 
 STORE = SessionStore.from_config()
@@ -74,7 +74,8 @@ def _status_compute(session_id: str) -> dict:
             "region_count": len(d["regions"]) if d else 0,
             "coverage": d["coverage"] if d else None,
             "scratch_bytes": sess.scratch_bytes(),
-            "scratch_limit": STORE.max_bytes}
+            "scratch_limit": STORE.max_bytes,
+            "capabilities": [vars(t) for t in probe.probe()]}
 
 
 async def status(session: str) -> str:
