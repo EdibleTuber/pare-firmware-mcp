@@ -24,10 +24,10 @@ def clamp(value: int | None, default: int, maximum: int) -> int:
     return max(1, min(value or default, maximum))
 
 
-def files(base: Path) -> list[Path]:
-    """Extracted files, without symlinks (an extracted rootfs can link to host
+def files(base: Path, root: Path | None = None) -> list[Path]:
+    """Extracted files under root (default base), without symlinks (an extracted rootfs can link to host
     paths) and without this worker's own extract.json records."""
-    return [p for p in sorted(base.rglob("*"))
+    return [p for p in sorted((root or base).rglob("*"))
             if p.is_file() and not p.is_symlink()
             and not (p.name == META and p.parent.parent == base)]
 

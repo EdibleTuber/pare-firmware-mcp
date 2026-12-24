@@ -133,3 +133,12 @@ def test_strings_needs_exactly_one_source():
     for kw in ({}, {"path": "seed/app.txt", "region_id": "r00000000"}):
         out = json.loads(asyncio_run(tools.strings(_sess(tools), **kw)))
         assert "region_id or path" in out["error"]
+
+
+def test_hash_is_bounded_and_a_directory_reaches_the_rest(monkeypatch):
+    monkeypatch.setattr(tools.limits, "DEFAULT_MAX_ENTRIES", 1)
+    out = json.loads(asyncio_run(tools.hash(_sess(tools))))
+    assert len(out["entries"]) == 1 and out["remaining"] > 1
+    out = json.loads(asyncio_run(tools.hash(_sess(tools), "seed", max_entries=5)))
+    assert [e["path"] for e in out["entries"]] == ["seed/app.txt", "seed/quiet.txt"]
+    assert out["limit_applied"] == 5 and out["remaining"] == 0

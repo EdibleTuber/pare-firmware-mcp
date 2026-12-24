@@ -102,10 +102,12 @@ TOOL_SPECS: list[ToolSpec] = [
              _in(session={"type": "string"}, path={"type": "string"},
                  from_line={"type": "integer"}, max_bytes={"type": "integer"})),
     ToolSpec("hash", "low",
-             "STATIC. sha256 of one extracted file, or with no path of every "
-             "region (listed as region:<id>) and every extracted file, up to "
-             f"{limits.MAX_ENTRIES} entries, with limit_applied and remaining.",
-             _in(session={"type": "string"}, path={"type": "string"})),
+             "STATIC. sha256 of one extracted file or directory, or with no path of "
+             "every region (listed as region:<id>) and extracted file. Bounded: "
+             f"default {limits.DEFAULT_MAX_ENTRIES} entries, clamp "
+             f"{limits.MAX_ENTRIES}, with limit_applied and remaining.",
+             _in(session={"type": "string"}, path={"type": "string"},
+                 max_entries={"type": "integer"})),
     ToolSpec("strings", "low",
              "STATIC. Printable ASCII runs of 4 or more bytes in one region or "
              f"one extracted file, from a {limits.DEFAULT_WINDOW} B window at "

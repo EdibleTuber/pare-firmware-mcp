@@ -247,26 +247,32 @@ async def read_file(session: str, path: str, from_line: int = 1,
     return _ok(f"window of {path}", **d)
 
 
-def _hash_compute(session_id: str, path: str | None) -> dict:
+def _hash_compute(session_id: str, path: str | None, max_entries: int | None) -> dict:
     base = _extracted(session_id)
-    cap = limits.MAX_ENTRIES
-    if path is not None:
-        return {"entries": [query.hash_file(base, _file(base, path))],
-                "limit_applied": cap, "remaining": 0}
-    sess = _session(session_id)
-    image = memoryview(sess.read_image())
-    rows = [{"path": f"region:{r['region_id']}", "size": r["size"],
-             "sha256": hashlib.sha256(image[r["offset"]:r["offset"] + r["size"]]).hexdigest()}
-            for r in _carve_regions(sess)[:cap]]
-    found = query.files(base)
-    total = len(_carve_regions(sess)) + len(found)
+    cap = query.clamp(max_entries, limits.DEFAULT_MAX_ENTRIES, limits.MAX_ENTRIES)
+    rows: list[dict] = []
+    regions_found: list[dict] = []
+    if path is None:
+        sess = _session(session_id)
+        image = memoryview(sess.read_image())
+        regions_found = _carve_regions(sess)
+        rows = [{"path": f"region:{r['region_id']}", "size": r["size"],
+                 "sha256": hashlib.sha256(
+                     image[r["offset"]:r["offset"] + r["size"]]).hexdigest()}
+                for r in regions_found[:cap]]
+        found = query.files(base)
+    else:
+        target = _inside(base, path)
+        found = query.files(base, target) if target.is_dir() else [_file(base, path)]
     rows += [query.hash_file(base, p) for p in found[:cap - len(rows)]]
-    return {"entries": rows, "limit_applied": cap, "remaining": total - len(rows)}
+    return {"entries": rows, "limit_applied": cap,
+            "remaining": len(regions_found) + len(found) - len(rows)}
 
 
-async def hash(session: str, path: str | None = None) -> str:
+async def hash(session: str, path: str | None = None,
+               max_entries: int | None = None) -> str:
     try:
-        d = await asyncio.to_thread(_hash_compute, session, path)
+        d = await asyncio.to_thread(_hash_compute, session, path, max_entries)
     except SessionError as exc:
         return _err(str(exc))
     return _ok(f"{len(d['entries'])} hashes", **d)

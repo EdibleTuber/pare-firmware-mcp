@@ -6,6 +6,8 @@
 
 **Status, 2026-12-23:** the code for Tasks 1 to 11, 14 and 15 was run in a scratch copy: 88 unit tests pass, and the results match the known facts on the golden dump. Tasks 12, 13 and 16 are specified but have not been run.
 
+**Implemented, 2026-12-23:** all 16 tasks, on branch `feat/firmware-worker`. The code there is the reference where it differs from this text.
+
 **Architecture:** The contract/server/handler split mirrors `pare-apk-mcp` and `pare-hardware-mcp`: a `contract.py` of bare-named `ToolSpec`s (import-rule safe), a `server.py` that turns them into FastMCP tools carrying risk-tier and produces metadata, and handler modules behind them. The deterministic core (magic/superblock parsers plus erase-run segmentation) produces the worker's central object — a `CarveMap` of typed regions with confidence, provenance and coverage arithmetic. Sessions are keyed by image `sha256`, never path, and own a scratch directory; the loaded image is never written to. External binaries are capability-probed, never assumed, and every extractor result names the tool and version that produced it.
 
 **Tech Stack:** Python ≥3.12 stdlib only (`struct`, `lzma`, `zlib`, `hashlib`, `re`, `shutil`), `mcp>=1.27.0,<2`, `pare-worker-kit` (git tag v0.3.0). No `binwalk`, no `unblob`, no `capstone`, no `agent_core`, ever. Phase 1 passes with zero external binaries installed.
