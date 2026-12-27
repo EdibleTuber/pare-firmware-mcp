@@ -34,3 +34,7 @@ SCAN_MEMORY = 4 << 30             # address space of the scan process
 SCAN_FILE_CAP = 16 << 20          # bytes of one file grep will scan before reporting `remaining`
 DEFAULT_WINDOW = 1 << 20          # strings windows over raw region bytes
 MAX_WINDOW = 8 << 20
+
+MAX_EDITS = 64                    # one plan
+MAX_EDIT_TEXT = 64 << 10          # bytes of one edit's text
+MAX_EDIT_FILE = 16 << 20          # bytes of one edit's source file
