@@ -82,8 +82,8 @@ def check(image: Path, log: Path, wrong_reads: list[str], jffs2_dir: Path | None
             failures.append(f"extract {name}: {out['error']}")
         return rid, out
 
-    _, out = extract("Data1")
-    got = {f["path"]: f["sha256"] for f in out.get("tree", [])}
+    rid, out = extract("Data1")
+    got = {f["path"].removeprefix(f"{rid}/"): f["sha256"] for f in out.get("tree", [])}
     expect("Data1 file count", len(got), DATA1_FILE_COUNT)
     expect("Data1 findings", out.get("findings"), [])
     if jffs2_dir is not None:
