@@ -10,7 +10,7 @@ RECORDS, _ = cpio.records(synth.cpio_newc(synth.ROOTFS))
 
 
 def edit(*raw, records=RECORDS):
-    recs, report = repack.apply(records, repack.read_edits(list(raw)))
+    recs, report = repack.apply(records, repack.read_edits(list(raw), {"r00050140"}))
     return {r.name: r for r in recs}, report
 
 
@@ -162,3 +162,32 @@ def test_a_build_that_reads_back_wrong_is_refused(monkeypatch):
     monkeypatch.setattr(pack, "build", lambda s, p: real(s, p[:-1] + bytes([p[-1] ^ 1])))
     with pytest.raises(repack.RepackError, match="read back"):
         rebuilt({"op": "remove", "path": "etc/start"})
+
+
+def test_a_region_id_inside_a_path_is_part_of_the_path():
+    with pytest.raises(repack.RepackError, match="etc/r00050140/rootfs/start: no file"):
+        edit({"op": "remove", "path": "etc/r00050140/rootfs/start"})
+
+
+def test_an_entry_that_does_not_parse_back_is_refused():
+    o = repack.open_slot(synth_slot.build())
+    bad = o.records[-1]
+    # A 9-digit header field shifts everything after it.
+    raw = bad.raw[:6] + b"100000000" + bad.raw[14:]
+    recs = [*o.records[:-1], cpio.Record(bad.name, bad.fields, bad.data, raw)]
+    recs = [r for r in recs if r.name != "bin/busybox"]
+    stream, _ = repack.pack_archive(o, recs)
+    with pytest.raises(repack.RepackError):
+        repack.build(o, recs, stream)
+
+
+def test_a_name_that_ends_the_archive_is_refused():
+    with pytest.raises(repack.RepackError, match="TRAILER"):
+        edit({"op": "add", "path": "TRAILER!!!", "text": "", "mode": "0644"})
+
+
+def test_header_numbers_over_32_bits_are_refused():
+    f = RECORDS[0].fields
+    last = cpio.make("etc/last", (0xFFFFFFFF, *f[1:]), b"")
+    with pytest.raises(repack.RepackError, match="32 bits"):
+        edit({"op": "add", "path": "etc/x", "text": "", "mode": "0644"}, records=[*RECORDS, last])

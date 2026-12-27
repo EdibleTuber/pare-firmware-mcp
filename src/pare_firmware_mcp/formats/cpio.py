@@ -97,6 +97,9 @@ def records(data: bytes) -> tuple[list[Record], bytes]:
         end = body + (size + 3 & ~3)
         raw_name = data[p + HDR_LEN:p + HDR_LEN + name_size]
         if raw_name == TRAILER.encode() + b"\0":
+            if data[end:].strip(b"\0"):
+                # The kernel would unpack a second archive over this one.
+                raise CpioError("there is data after the end of the cpio archive")
             return out, data[p:]
         if end > len(data):
             raise CpioError(f"cpio entry at +0x{p:x} is truncated")
@@ -115,6 +118,8 @@ def make(name: str, fields: tuple[int, ...], data: bytes) -> Record:
     raw_name = name.encode() + b"\0"
     f = list(fields)
     f[6], f[11] = len(data), len(raw_name)
+    if max(f) > 0xFFFFFFFF:
+        raise CpioError(f"cpio entry {name}: a header number does not fit 32 bits")
     head = b"070701" + b"".join(b"%08X" % v for v in f) + raw_name
     raw = head + bytes(-len(head) % 4) + data + bytes(-len(data) % 4)
     return Record(name, tuple(f), data, raw)

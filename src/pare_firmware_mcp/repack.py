@@ -6,6 +6,7 @@ bytes, the slot is refused, so an edited archive differs only by its edits.
 from __future__ import annotations
 
 import hashlib, os, platform, re, stat
+from collections.abc import Collection
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import version
@@ -85,15 +86,22 @@ class Edit:
 _FIELDS = {"replace": {"source_path", "text"}, "add": {"source_path", "text", "mode"},
            "remove": set(), "patch_bytes": {"find", "replace"}}
 # The other tools' paths start with the region id and the archive's directory.
-_TOOL_PREFIX = re.compile(r"/*r[0-9a-f]{8}/rootfs(?=/)")
+_TOOL_PREFIX = re.compile(r"/*(r[0-9a-f]{8}|c\d{2,}_[^/]*)/rootfs(?=/)")
 
 
-def _path(given: str) -> str:
-    parts = [p for p in _TOOL_PREFIX.sub("", given, count=1).split("/") if p not in ("", ".")]
+def _path(given: str, region_ids: Collection[str]) -> str:
+    inner = given
+    if m := _TOOL_PREFIX.match(given):
+        if m[1] not in region_ids:
+            raise RepackError(f"path {given!r} is in another region ({m[1]}), not in this slot")
+        inner = given[m.end():]
+    parts = [p for p in inner.split("/") if p not in ("", ".")]
     if ".." in parts:
         raise RepackError(f"path {given!r} is outside the root filesystem")
     if not parts or "\0" in given:
         raise RepackError(f"path {given!r} does not name a file")
+    if parts == [cpio.TRAILER]:
+        raise RepackError(f"path {given!r} is the name that ends a cpio archive")
     return "/".join(parts)
 
 
@@ -133,7 +141,7 @@ def _pattern(raw: dict, field: str) -> bytes:
         raise RepackError(f"patch_bytes {raw['path']}: {field} is not valid hex") from None
 
 
-def _read_edit(raw: dict) -> Edit:
+def _read_edit(raw: dict, region_ids: Collection[str]) -> Edit:
     raw = {k: v for k, v in raw.items() if v is not None}
     op = raw.get("op")
     if op not in _FIELDS:
@@ -148,7 +156,7 @@ def _read_edit(raw: dict) -> Edit:
         raise RepackError(f"{op}: the edit holds characters that are not valid text") from None
     if "path" not in raw:
         raise RepackError(f"{op}: path is missing")
-    path = _path(raw["path"])
+    path = _path(raw["path"], region_ids)
     if op == "remove":
         return Edit(op, path)
     if op == "patch_bytes":
@@ -166,11 +174,12 @@ def _read_edit(raw: dict) -> Edit:
     return Edit(op, path, content=content, mode=mode, source=source)
 
 
-def read_edits(raw: list[dict]) -> list[Edit]:
-    """The edits, checked on their own, with their source files read."""
+def read_edits(raw: list[dict], region_ids: Collection[str] = ()) -> list[Edit]:
+    """The edits, checked on their own, with their source files read. region_ids
+    are the regions of this slot: a path may start with one, as other tools give it."""
     if len(raw) > limits.MAX_EDITS:
         raise RepackError(f"{len(raw)} edits: at most {limits.MAX_EDITS} fit one plan")
-    edits = [_read_edit(r) for r in raw]
+    edits = [_read_edit(r, region_ids) for r in raw]
     seen: set[str] = set()
     for e in edits:
         if e.path in seen:
@@ -210,6 +219,7 @@ def _row(e: Edit, old: bytes | None, new: bytes | None, mode: int) -> dict:
     return row
 
 
+@_named()
 def apply(records: list[cpio.Record], edits: list[Edit]) -> tuple[list[cpio.Record], list[dict]]:
     """(the edited entries, one report row per edit). Untouched entries are the
     same objects, in the same order; added ones come last."""
@@ -275,9 +285,12 @@ def build(o: Opened, records: list[cpio.Record], stream: bytes) -> bytes:
     with _named():
         out = pack.build(o.slot, payload)
         got = pack.parse(out).payload
+        # Parsed again, not compared with the bytes that were packed: an entry
+        # written wrongly would be equal there and still not be readable.
+        entries, tail = cpio.records(lzop.decompress(got, o.offset, MAX_UNPACKED)[0])
         same = (len(out) == o.slot.size and len(got) == len(old)
                 and got[:o.offset] == old[:o.offset] and got[end:] == old[end:]
-                and lzop.decompress(got, o.offset, MAX_UNPACKED)[0] == cpio.join(records, o.tail))
+                and entries == records and tail == o.tail)
     if not same:
         raise RepackError("the finished slot does not read back as planned")
     return out

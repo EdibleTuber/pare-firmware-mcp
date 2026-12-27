@@ -95,3 +95,20 @@ async def test_damaged_or_unknown_plans_are_refused(loaded):
     # Planning again repairs it.
     assert (await plan(loaded, EDIT))["plan_id"] == out["plan_id"]
     assert plans.load(sess, out["plan_id"]).edits[0].content == EDIT["text"].encode()
+
+
+async def test_paths_from_an_extract_reply_of_the_slot_are_accepted(loaded):
+    sid, rid = loaded
+    kernel = next(r["region_id"] for r in json.loads(await tools.regions(sid))["regions"]
+                  if r["name"] == "lzma-alone")
+    for region in (rid, kernel):
+        reply = json.loads(await tools.extract(sid, region))
+        [path] = [f["path"] for f in reply["tree"] if f["path"].endswith("/etc/start")]
+        assert path.startswith(f"{region}/rootfs/")
+        out = await plan(loaded, {**EDIT, "path": path})
+        assert out.get("error") is None and out["edits"][0]["path"] == "etc/start"
+
+
+async def test_a_path_from_another_region_is_refused(loaded):
+    out = await plan(loaded, {**EDIT, "path": "c02_Data1/rootfs/etc/start"})
+    assert "c02_Data1" in out["error"] and "another region" in out["error"]

@@ -496,7 +496,10 @@ def _plan_compute(session_id: str, region_id: str, raw: list[dict]) -> dict:
         raise SessionError("give at least one edit")
     sess = _session(session_id)
     region, window = _slot_window(sess, region_id)
-    edits = repack.read_edits(raw)
+    end = region["offset"] + region["size"]
+    edits = repack.read_edits(raw, {
+        r["region_id"] for r in _map(sess)["regions"]
+        if region["offset"] <= r["offset"] and r["offset"] + r["size"] <= end})
     opened = repack.open_slot(window)
     records, rows = repack.apply(opened.records, edits)
     stream, unpacked = repack.pack_archive(opened, records)

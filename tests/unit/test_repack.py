@@ -3,7 +3,7 @@ import gzip
 import pytest
 
 from pare_firmware_mcp import repack
-from pare_firmware_mcp.formats import lzo
+from pare_firmware_mcp.formats import lzo, lzop
 from tests.fixtures import synth, synth_slot
 
 
@@ -47,3 +47,11 @@ def test_missing_lzo_is_a_repack_error(monkeypatch):
     monkeypatch.setattr(lzo, "compress_block", missing)
     with pytest.raises(repack.RepackError, match="liblzo2"):
         repack.open_slot(blob)
+
+
+def test_a_second_archive_behind_the_first_is_refused():
+    # The kernel would unpack both, and the second could undo an edit.
+    blob = synth.cpio_newc(synth.ROOTFS)
+    archive = lzop.pack(blob * 2, synth.lzop(blob))
+    with pytest.raises(repack.RepackError, match="after the end of the cpio archive"):
+        repack.open_slot(synth_slot.build(archive=archive))
