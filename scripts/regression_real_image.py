@@ -7,8 +7,8 @@ Driven only by environment variables, and reads no path unless they are set:
     PARE_FW_WRONG_READS  optional, colon-separated dumps of the wrong size
     PARE_FW_JFFS2_DIR    optional, known-good Data1 files to compare against
 
-The inputs are only read. Extraction goes to a temporary directory that is
-removed afterwards. Exit 0: every check passed. 1: failures, all listed.
+The inputs are only read. Extraction and the rebuilt slot go to a temporary
+directory that is removed afterwards. Needs liblzo2. Exit 0: every check passed. 1: failures, all listed.
 2: not configured.
 """
 from __future__ import annotations
@@ -20,12 +20,16 @@ import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 PARTITIONS = ["ALL", "Bootloader", "Config", "Factory", "Firmware1", "Firmware2",
               "Data1", "Data2", "PADDING"]
 DATA1_FILE_COUNT = 4
 ROOTFS = {"offset": 0x3F4728, "format": "lzop", "entries": 734}  # without the end marker
+SLOT = {"size": 12_582_912, "archive_room": 11_960_489}
+EDITED = "usr/sbin/autorun"
+CALL_LIMIT = 40                         # seconds; PARE gives a call 60
 # Case-insensitive. All three are 0 when case-sensitive.
 MQTT_EXPECT = {"Data1": 0, "Firmware1": 1, "payload": 7}
 
@@ -36,6 +40,59 @@ def parse_wrong_reads(value: str) -> list[str]:
 
 def _call(coro) -> dict:
     return json.loads(asyncio.run(coro))
+
+
+def _rootfs(store: Path, sid: str, rid: str) -> dict[str, str]:
+    """Path to sha256, or link target, of every unpacked file."""
+    root = store / sid / "extracted" / rid / "rootfs"
+    return {str(p.relative_to(root)): os.readlink(p) if p.is_symlink()
+            else hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in root.rglob("*") if p.is_symlink() or p.is_file()}
+
+
+def check_rebuild(expect, sid: str, rid: str, store: Path) -> None:
+    """Edit one file of the real slot, build it, and unpack the result."""
+    from pare_firmware_mcp import tools
+    root = store / "artifacts"
+    root.mkdir()
+    (root / ".bench-store-id").write_text("regression\n")
+    tools.ARTIFACT_ROOT = str(root)
+    before = _rootfs(store, sid, rid)
+    source = store / "edited"
+    source.write_bytes((store / sid / "extracted" / rid / "rootfs" / EDITED).read_bytes()
+                       + b"# regression check\n")
+
+    def timed(label: str, coro) -> dict:
+        start = time.monotonic()
+        out = _call(coro)
+        took = time.monotonic() - start
+        expect(f"{label} error", out.get("error"), None)
+        print(f"      {label} took {took:.1f} s")
+        expect(f"{label} is under {CALL_LIMIT} s", took < CALL_LIMIT, True)
+        return out
+
+    # plan refuses a slot whose archive does not rebuild byte for byte.
+    plan = timed("plan", tools.plan(sid, rid, [
+        {"op": "replace", "path": EDITED, "source_path": str(source)}]))
+    expect("space for the archive", plan.get("packed_room"), SLOT["archive_room"])
+    print(f"      packed size {plan.get('packed_size')} B")
+    expect("the edit fits", plan.get("fits"), True)
+    if not plan.get("plan_id"):
+        return
+    built = timed("candidate", tools.candidate(sid, plan["plan_id"], "slot.bin", "regression",
+                                               "regression"))
+    if "error" in built:
+        return
+    expect("rebuilt slot size", built["size"], SLOT["size"])
+    new = _call(tools.load(built["path"]))
+    kernel = next(r["region_id"] for r in new["regions"] if r["name"] == "uimage")
+    out = _call(tools.extract(new["session"], kernel))
+    expect("rebuilt root filesystem entries",
+           [e["entries"] for e in out.get("embedded_rootfs", [])], [ROOTFS["entries"]])
+    after = _rootfs(store, new["session"], kernel)
+    expect("files that changed",
+           sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k)),
+           [EDITED])
 
 
 def check(image: Path, log: Path, wrong_reads: list[str], jffs2_dir: Path | None,
@@ -95,6 +152,7 @@ def check(image: Path, log: Path, wrong_reads: list[str], jffs2_dir: Path | None
     expect("Firmware1 embedded root filesystem",
            [{k: e[k] for k in ROOTFS} for e in out.get("embedded_rootfs", [])], [ROOTFS])
     expect("Firmware1 findings", out.get("findings"), [])
+    check_rebuild(expect, sid, rid, store)
     for fold in (True, False):
         flags = re.IGNORECASE if fold else 0
         counts = {n: len(re.findall(rb"mqtt", data[slice(*span[n])], flags))

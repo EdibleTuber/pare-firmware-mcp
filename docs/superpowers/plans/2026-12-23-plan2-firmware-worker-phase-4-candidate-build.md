@@ -1,5 +1,7 @@
 # pare-firmware-mcp Phase 4 (candidate build) — Implementation Plan (Plan 2)
 
+> **Replaced, 2026-12-27**, by `2026-12-27-firmware-repackage-stage-b.md`. Kept for reference.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 > **Status, 2026-12-23: revise before executing.** Checked against the spec, the kit and the golden dump. The code below has not been run and does not match the target in these places.
