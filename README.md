@@ -20,6 +20,7 @@ read-only; a copy is verified by sha256 before analysis begins.
 | `strings` | low | result |
 | `entropy` | low | result |
 | `versions` | low | result |
+| `plan` | medium | result |
 
 `extract` also unpacks a root filesystem embedded in a kernel (a cpio initramfs,
 plain or packed with gzip, bzip2, xz, lzma or lzop) into `rootfs/` beside the

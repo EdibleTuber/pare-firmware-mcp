@@ -142,6 +142,31 @@ TOOL_SPECS: list[ToolSpec] = [
              f"extracted first. Up to {limits.DEFAULT_MAX_ENTRIES} rows, with "
              "limit_applied and remaining.",
              _in(session={"type": "string"})),
+    ToolSpec("plan", "medium",
+             "STATIC (reads local files, writes only this worker's scratch; nothing is "
+             "flashed). Check a set of edits to the root filesystem inside a firmware "
+             "slot, and report whether the result fits. No image is built: pass plan_id "
+             "to candidate. region_id must be the slot's partition, so load needs "
+             "layout_path. edits is a list of objects, each with op and path (relative "
+             "to the root filesystem, such as etc/fstab). op is one of: replace, with "
+             "source_path (a local file) or text, which keeps the mode; add, with "
+             "source_path or text, and mode as octal text such as 0755; remove, for a "
+             "file or symlink; patch_bytes, with find and replace of equal length, as "
+             "text or as hex after hex:, where find must occur exactly once. text is "
+             "written exactly as given. Source files are copied into the plan, so later "
+             "changes to them are not used. Refuses any slot it cannot first rebuild "
+             "byte for byte. over_by says how many packed bytes too large the result is; "
+             "plan_id is null when it does not fit. unpacked_change is RAM the device "
+             f"will use. Up to {limits.MAX_EDITS} edits, {limits.MAX_EDIT_TEXT} B of text "
+             f"and {limits.MAX_EDIT_FILE} B of source file each.",
+             _in(session={"type": "string"}, region_id={"type": "string"},
+                 edits={"type": "array", "maxItems": limits.MAX_EDITS, "items": {
+                     "type": "object", "required": ["op", "path"], "properties": {
+                         "op": {"type": "string",
+                                "enum": ["replace", "add", "remove", "patch_bytes"]},
+                         "path": {"type": "string"}, "source_path": {"type": "string"},
+                         "text": {"type": "string"}, "mode": {"type": "string"},
+                         "find": {"type": "string"}, "replace": {"type": "string"}}}})),
 ]
 
 

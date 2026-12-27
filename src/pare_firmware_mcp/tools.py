@@ -16,7 +16,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from pare_firmware_mcp import extract as extract_mod
-from pare_firmware_mcp import layout, limits, probe, query, scan
+from pare_firmware_mcp import layout, limits, plans, probe, query, repack, scan
 from pare_firmware_mcp.carve import CarveMap, RegionOutOfRange
 from pare_firmware_mcp.session import (
     ImageSession, SessionError, SessionStore, read_json, write_json,
@@ -455,3 +455,51 @@ async def versions(session: str) -> str:
         return _err(str(exc))
     return _ok(f"{len(d['versions'])} version strings in {d['regions_searched']} regions "
                f"and {d['files_searched']} extracted files", **d)
+
+
+def _slot_window(sess: ImageSession, region_id: str) -> tuple[dict, bytes]:
+    """The partition and its bytes. A slot's end is only known from the
+    device's own partition table, so other regions are refused."""
+    region = _region(sess, region_id)
+    if region["kind"] != "partition":
+        parts = [r for r in _map(sess)["regions"] if r["kind"] == "partition"]
+        if not parts:
+            raise SessionError("no partitions are known for this image: call load again with "
+                               "layout_path, a console log holding the partition table")
+        around = [r for r in parts if r["offset"] <= region["offset"]
+                  and region["offset"] + region["size"] <= r["offset"] + r["size"]]
+        hint = ""
+        if around:
+            p = min(around, key=lambda r: r["size"])
+            hint = f": use {p['name']} ({p['region_id']}), which holds it"
+        raise SessionError(f"region {region_id} is not a partition{hint}")
+    return region, sess.read_image()[region["offset"]:region["offset"] + region["size"]]
+
+
+def _plan_compute(session_id: str, region_id: str, raw: list[dict]) -> dict:
+    if not raw:
+        raise SessionError("give at least one edit")
+    sess = _session(session_id)
+    region, window = _slot_window(sess, region_id)
+    edits = repack.read_edits(raw)
+    opened = repack.open_slot(window)
+    records, rows = repack.apply(opened.records, edits)
+    stream, unpacked = repack.pack_archive(opened, records)
+    over = max(0, len(stream) - opened.room)
+    report = {"fits": not over, "over_by": over, "packed_size": len(stream),
+              "packed_room": opened.room, "unpacked_change": unpacked - opened.raw_size,
+              "edits": rows}
+    saved = None if over else plans.save(sess, region, edits, report, STORE.max_bytes)
+    return {"plan_id": saved and saved.plan_id, **report}
+
+
+async def plan(session: str, region_id: str, edits: list[dict]) -> str:
+    try:
+        d = await asyncio.to_thread(_plan_compute, session, region_id, edits)
+    except (SessionError, repack.RepackError) as exc:
+        return _err(str(exc))
+    if not d["fits"]:
+        return _ok(f"does NOT fit: over by {d['over_by']} B packed. Nothing was saved. Remove "
+                   "files or make them smaller", **d)
+    return _ok(f"plan {d['plan_id']}: {len(d['edits'])} edits, {d['packed_size']} of "
+               f"{d['packed_room']} B packed. No image was built", **d)
