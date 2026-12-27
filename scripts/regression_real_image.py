@@ -25,6 +25,7 @@ from pathlib import Path
 PARTITIONS = ["ALL", "Bootloader", "Config", "Factory", "Firmware1", "Firmware2",
               "Data1", "Data2", "PADDING"]
 DATA1_FILE_COUNT = 4
+ROOTFS = {"offset": 0x3F4728, "format": "lzop", "entries": 734}  # without the end marker
 # Case-insensitive. All three are 0 when case-sensitive.
 MQTT_EXPECT = {"Data1": 0, "Firmware1": 1, "payload": 7}
 
@@ -90,7 +91,10 @@ def check(image: Path, log: Path, wrong_reads: list[str], jffs2_dir: Path | None
                 for p in jffs2_dir.iterdir() if p.is_file()}
         expect("Data1 hashes match the known files", got == want, True)
 
-    rid, _ = extract("Firmware1")
+    rid, out = extract("Firmware1")
+    expect("Firmware1 embedded root filesystem",
+           [{k: e[k] for k in ROOTFS} for e in out.get("embedded_rootfs", [])], [ROOTFS])
+    expect("Firmware1 findings", out.get("findings"), [])
     for fold in (True, False):
         flags = re.IGNORECASE if fold else 0
         counts = {n: len(re.findall(rb"mqtt", data[slice(*span[n])], flags))

@@ -117,3 +117,38 @@ def jffs2_fs() -> bytes:
         dirent("deleted.cfg", 7, 5), inode(7, 1, b"gone"), dirent("deleted.cfg", 0, 6),
         dirent("ghost.cfg", 8, 7),                          # no inode 8 anywhere
     ])
+
+
+def cpio_newc(entries: list[tuple[str, int, bytes]], *, trailer: bool = True) -> bytes:
+    """entries are (name, mode, data). An inode of its own for each."""
+    out = b""
+    for i, (name, mode, data) in enumerate(entries + ([("TRAILER!!!", 0, b"")] if trailer else [])):
+        raw = name.encode() + b"\0"
+        fields = (i + 1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(raw), 0)
+        head = b"070701" + b"".join(b"%08X" % v for v in fields) + raw
+        out += head + bytes(-len(head) % 4) + data + bytes(-len(data) % 4)
+    return out
+
+
+def lzop(data: bytes, block: int = 4096) -> bytes:
+    """An lzop stream with adler32 checksums, as lzop itself writes by default."""
+    head = struct.pack(">HHHBBIIIIB", 0x1030, 0x2080, 0x0940, 1, 5, 0x3, 0, 0, 0, 0)
+    out = b"\x89LZO\x00\r\n\x1a\n" + head + struct.pack(">I", zlib.adler32(head))
+    for i in range(0, len(data), block):
+        raw = data[i:i + block]
+        out += struct.pack(">III", len(raw), len(raw), zlib.adler32(raw)) + raw
+    return out + bytes(4)
+
+
+ROOTFS = [("dev", 0o040755, b""), ("dev/console", 0o020600, b""),
+          ("bin", 0o040755, b""), ("bin/busybox", 0o100755, b"\x7fELF made up" * 40),
+          ("etc", 0o040755, b""), ("etc/inittab", 0o100644, b"::sysinit:/etc/start\n"),
+          ("etc/start", 0o100755, b"#!/bin/sh\necho made up\n"),
+          ("init", 0o120777, b"bin/busybox")]
+
+
+def kernel_with(archive: bytes) -> bytes:
+    """An LZMA-packed kernel with the archive inside. The strings are those of a
+    real kernel's own unpacker, which are signatures with no archive behind them."""
+    noise = b"no cpio magic\x00070701\x00\x00\x89LZO\x00\r\n\x1a\n\x00\x1f\x8b\x08\x00"
+    return _lzma_alone(KERNEL_TEXT + noise + bytes(500) + archive + bytes(300))

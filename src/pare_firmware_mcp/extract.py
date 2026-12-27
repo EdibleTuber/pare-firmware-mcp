@@ -7,6 +7,7 @@ from __future__ import annotations
 import errno, hashlib, lzma, os, shutil, stat, subprocess, sys, threading, time, zlib
 from pathlib import Path
 
+from pare_firmware_mcp import nested
 from pare_firmware_mcp.formats import jffs2, uimage
 from pare_firmware_mcp.probe import ToolInfo
 from pare_firmware_mcp.session import read_json, write_json
@@ -15,13 +16,17 @@ from pare_firmware_mcp.session import read_json, write_json
 # can be written. Raise EXTRACT_VERSION when the same region can extract to a
 # different tree; older records are then not reused.
 META_DIR = "extract-records"
-EXTRACT_VERSION = 1
+EXTRACT_VERSION = 2
 _LOCK = threading.Lock()               # handlers run in threads
 EXTERNAL_TIMEOUT = 120                 # seconds
 POLL_SECONDS = 0.1                     # how often an extractor's output is measured
 _BAD_PATH = {errno.EEXIST, errno.ENOTDIR, errno.EISDIR, errno.ENAMETOOLONG}
 STDLIB_VERSION = f"python {sys.version.split()[0]}"
 JFFS2_READER = "pare-firmware-mcp own JFFS2 reader"
+ROOTFS_DIR = "rootfs"
+# What a Linux init reads first. /init is what the kernel runs from an initramfs.
+BOOT_FILES = ("init", "linuxrc", "sbin/init", "etc/init", "etc/inittab", "etc/rc",
+              "etc/rcS", "etc/rc.local", "etc/init.d/rcS", "etc_ro/inittab", "etc_ro/rcS")
 
 
 class ExtractError(Exception):
@@ -137,6 +142,68 @@ def _safe_target(region_dir: Path, name: str) -> Path:
     return target
 
 
+def _write_new(work: Path, name: str, blob: bytes, findings: list[str]) -> None:
+    path = _safe_target(work, name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as f:
+            f.write(blob)
+    except OSError as exc:
+        if exc.errno not in _BAD_PATH:
+            raise
+        findings.append(f"{name}: cannot be written here: {exc.strerror}")
+
+
+def _write_rootfs(work: Path, name: str, entries: list, findings: list[str]) -> None:
+    """Write one archive under work/name. Symlinks come last and are never
+    followed, so no entry can be written through one to somewhere else."""
+    root = work / name
+    root.mkdir()
+    links, special = [], 0
+    for e in entries:
+        parts = [p for p in e.name.split("/") if p not in ("", ".")]
+        if not parts:
+            continue
+        if ".." in parts:
+            findings.append(f"{name}: entry {e.name!r} leaves the archive: skipped")
+        elif e.kind == "special":
+            special += 1
+        elif e.kind == "symlink":
+            links.append((parts, e.data))
+        elif e.kind == "file":
+            _write_new(work, "/".join([name, *parts]), e.data, findings)
+        else:
+            try:
+                root.joinpath(*parts).mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                if exc.errno not in _BAD_PATH:
+                    raise
+                findings.append(f"{name}/{'/'.join(parts)}: cannot be created: {exc.strerror}")
+    for parts, target in links:
+        path = root.joinpath(*parts)
+        try:
+            if not path.parent.resolve().is_relative_to(root.resolve()):
+                raise OSError(errno.ENOTDIR, "its directory is a link out of the archive")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(os.fsdecode(target.split(b"\0", 1)[0]))
+        except (OSError, RuntimeError) as exc:
+            findings.append(f"{name}/{'/'.join(parts)}: link not created: {exc}")
+    if special:
+        findings.append(f"{name}: {special} device nodes or other special files not created")
+
+
+def _boot_files(work: Path, name: str) -> list[dict]:
+    """The boot files present, with a link's target as the archive states it."""
+    out = []
+    for f in BOOT_FILES:
+        p = work / name / f
+        if p.is_symlink():
+            out.append({"path": f"{name}/{f}", "link_to": os.readlink(p)})
+        elif p.is_file():
+            out.append({"path": f"{name}/{f}", "size": p.stat().st_size})
+    return out
+
+
 def _open_up(root: Path) -> None:
     """Give the worker access to a tree unpacked with the firmware's modes."""
     for d, dirs, names in os.walk(root):               # top down, links not followed
@@ -202,9 +269,11 @@ def _extract(sess, region: dict, caps: list[ToolInfo], store_max_bytes: int) -> 
     outputs: list[tuple[str, bytes]] = []
     findings: list[str] = []
     argv_for = None
+    kernel = False                              # the last output may embed a root filesystem
 
     if name == "lzma-alone":
         outputs.append(("payload.bin", _lzma(window, budget)))
+        kernel = True
         extractor, version = "stdlib-lzma FORMAT_ALONE", STDLIB_VERSION
     elif name == "uimage":
         if not uimage.hdr_crc_ok(window, off):
@@ -217,6 +286,7 @@ def _extract(sess, region: dict, caps: list[ToolInfo], store_max_bytes: int) -> 
         elif not uimage.data_crc_ok(window, off):
             findings.append("uImage data CRC mismatch: the payload is damaged")
         outputs.append(("payload-raw.bin", payload))
+        kernel = True
         extractor, version = "stdlib-uimage-unwrap", STDLIB_VERSION
         if payload[:1] == b"\x5d":
             try:
@@ -229,6 +299,7 @@ def _extract(sess, region: dict, caps: list[ToolInfo], store_max_bytes: int) -> 
     elif name == "gzip":
         outputs.append(("decompressed.bin", _inflate(
             zlib.decompressobj(16 + zlib.MAX_WBITS), window, budget)))
+        kernel = True
         extractor, version = "stdlib-zlib", STDLIB_VERSION
     elif name == "erase-run":
         outputs.append(("region.bin", window))
@@ -263,18 +334,28 @@ def _extract(sess, region: dict, caps: list[ToolInfo], store_max_bytes: int) -> 
     # while it runs and again afterwards.
     if sum(len(b) for _, b in outputs) > budget or (argv_for and len(window) > budget):
         raise _quota(budget)
+    archives = nested.find(outputs[-1][1], budget - sum(len(b) for _, b in outputs)) \
+        if kernel else []
+    embedded: list[dict] = []
     try:
         work.mkdir(parents=True)
         for out_name, blob in outputs:
-            path = _safe_target(work, out_name)
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with path.open("xb") as f:
-                    f.write(blob)
-            except OSError as exc:
-                if exc.errno not in _BAD_PATH:
-                    raise
-                findings.append(f"{out_name}: cannot be written here: {exc.strerror}")
+            _write_new(work, out_name, blob, findings)
+        for a in archives:
+            where = f"{a.format} cpio archive at 0x{a.offset:x} in {outputs[-1][0]}"
+            row = {"file": outputs[-1][0], "offset": a.offset, "format": a.format,
+                   "packed_size": a.size, "entries": len(a.entries), "path": None,
+                   "boot_files": []}
+            if a.problem:
+                findings.append(f"{where}: {'incomplete' if a.entries else 'not unpacked'}: "
+                                f"{a.problem}")
+            if a.entries:
+                n = sum(e["path"] is not None for e in embedded)
+                sub = f"{ROOTFS_DIR}-{n + 1}" if n else ROOTFS_DIR
+                _write_rootfs(work, sub, a.entries, findings)
+                row.update(path=f"{rid}/{sub}", boot_files=[
+                    {**b, "path": f"{rid}/{b['path']}"} for b in _boot_files(work, sub)])
+            embedded.append(row)
         if argv_for:
             src = partial_root / f"{rid}.window"
             src.write_bytes(window)
@@ -292,6 +373,7 @@ def _extract(sess, region: dict, caps: list[ToolInfo], store_max_bytes: int) -> 
     meta = {"region_id": rid, **identity, "extractor": extractor,
             "extractor_version": version, "reused": False, "findings": findings,
             "total_bytes": total, "file_count": len(files_out), "tree": files_out,
+            "embedded_rootfs": embedded,
             "region_sha256": hashlib.sha256(window).hexdigest()}
     record.parent.mkdir(exist_ok=True)
     write_json(record, meta)                    # last: marks the extraction complete

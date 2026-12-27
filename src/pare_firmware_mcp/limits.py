@@ -11,6 +11,9 @@ MAX_REGIONS = 2000
 
 DEFAULT_MAX_ENTRIES = 200
 MAX_ENTRIES = 2000
+# extract's reply stays small enough for an agent to see it whole: a kernel's
+# root filesystem has hundreds of files, and tree lists them.
+EXTRACT_TREE_ENTRIES = 20
 
 DEFAULT_MAX_HITS = 100
 MAX_HITS = 1000

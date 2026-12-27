@@ -21,5 +21,9 @@ read-only; a copy is verified by sha256 before analysis begins.
 | `entropy` | low | result |
 | `versions` | low | result |
 
+`extract` also unpacks a root filesystem embedded in a kernel (a cpio initramfs,
+plain or packed with gzip, bzip2, xz, lzma or lzop) into `rootfs/` beside the
+kernel. An LZ4 archive is named in `findings` and not unpacked.
+
 Phase 4 (candidate build) adds `plan` and `candidate`, both medium. See
 `docs/superpowers/specs/2026-12-23-pare-firmware-mcp-design.md`.
