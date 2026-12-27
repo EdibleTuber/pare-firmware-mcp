@@ -60,7 +60,7 @@ async def test_status_reports_map_and_scratch(store, image):
     assert st["map_cached"] is True
     assert st["scratch_bytes"] > 0
     assert st["scratch_limit"] == 8 << 20
-    assert {c["name"] for c in st["capabilities"]} == set(probe.EXT_TOOLS)
+    assert {c["name"] for c in st["capabilities"]} == {*probe.EXT_TOOLS, "liblzo2"}
     assert len(st["coverage"]["gaps"]) == len(out["coverage"]["gaps"])
 
 

@@ -15,7 +15,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from pare_worker_kit import PRODUCES_RESULT
+from pare_worker_kit import (
+    PRODUCES_ARTIFACT, PRODUCES_RESULT, RESERVED_DRIVE_ID_ARG, RESERVED_SLUG_ARG,
+)
 
 from pare_firmware_mcp import limits
 
@@ -167,6 +169,20 @@ TOOL_SPECS: list[ToolSpec] = [
                          "path": {"type": "string"}, "source_path": {"type": "string"},
                          "text": {"type": "string"}, "mode": {"type": "string"},
                          "find": {"type": "string"}, "replace": {"type": "string"}}}})),
+    ToolSpec("candidate", "medium",
+             "STATIC (writes two new local files; nothing is flashed). Build the firmware "
+             "slot image a plan describes. The loaded dump is never changed. Writes the "
+             "image under name and a manifest under name.manifest.json, and returns the "
+             "image's descriptor (path, size, sha256), not its bytes. The image is read "
+             "back and compared with the plan before it is written, but it has NOT been "
+             "booted. Read the manifest before anyone flashes it: not_understood lists "
+             "what is still unknown. Flashing is done elsewhere, by the operator. An "
+             "existing name is refused.",
+             _in(session={"type": "string"}, plan_id={"type": "string"},
+                 name={"type": "string"},
+                 **{RESERVED_SLUG_ARG: {"type": "string"}},
+                 **{RESERVED_DRIVE_ID_ARG: {"type": "string"}}),
+             produces=PRODUCES_ARTIFACT),
 ]
 
 

@@ -7,14 +7,18 @@ from __future__ import annotations
 import ast
 import pathlib
 
-from pare_worker_kit import PRODUCES_RESULT, VALID_RISK_TIERS
+from pare_worker_kit import (
+    PRODUCES_ARTIFACT, PRODUCES_RESULT, RESERVED_DRIVE_ID_ARG, RESERVED_SLUG_ARG,
+    VALID_RISK_TIERS,
+)
 
 from pare_firmware_mcp.contract import CONTRACT_VERSION, TOOL_SPECS
 from pare_firmware_mcp import limits
 
 EXPECTED = {"load", "status", "regions", "extract", "tree",
-            "grep", "read_file", "hash", "strings", "entropy", "versions", "plan"}
-MEDIUM = {"extract", "plan"}
+            "grep", "read_file", "hash", "strings", "entropy", "versions", "plan",
+            "candidate"}
+MEDIUM = {"extract", "plan", "candidate"}
 ALLOWED_IMPORT_ROOTS = {"__future__", "dataclasses", "typing",
                         "pare_worker_kit", "pare_firmware_mcp"}
 
@@ -30,10 +34,16 @@ def test_no_tool_name_carries_the_worker_prefix():
         assert not spec.name.startswith("firmware_"), spec.name
 
 
-def test_every_tool_advertises_a_valid_tier_and_produces_result():
+def test_every_tool_advertises_a_valid_tier_and_what_it_produces():
     for spec in TOOL_SPECS:
         assert spec.risk_tier in VALID_RISK_TIERS, spec.name
-        assert spec.produces == PRODUCES_RESULT, spec.name
+        assert spec.produces == (PRODUCES_ARTIFACT if spec.name == "candidate"
+                                 else PRODUCES_RESULT), spec.name
+
+
+def test_candidate_takes_the_arguments_the_daemon_injects():
+    [spec] = [s for s in TOOL_SPECS if s.name == "candidate"]
+    assert {RESERVED_SLUG_ARG, RESERVED_DRIVE_ID_ARG} <= set(spec.input_schema["properties"])
 
 
 def test_only_the_writing_tools_are_medium():

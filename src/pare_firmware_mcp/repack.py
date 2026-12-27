@@ -5,14 +5,24 @@ bytes, the slot is refused, so an edited archive differs only by its edits.
 """
 from __future__ import annotations
 
-import hashlib, os, re, stat
+import hashlib, os, platform, re, stat
 from contextlib import contextmanager
 from dataclasses import dataclass
+from importlib.metadata import version
 
 from pare_firmware_mcp import limits, nested
 from pare_firmware_mcp.formats import cpio, lzo, lzop, pack
 
 MAX_UNPACKED = 128 << 20
+# Stated in every manifest: what the round trip on this host cannot show.
+NOT_UNDERSTOOD = (
+    "PACK field at 0x08: meaning unknown, carried unchanged",
+    "PACK field at 0x10 (16 B): checksum of unknown algorithm, carried unchanged",
+    "PACK field at 0xFC (4 B): checksum of unknown algorithm, carried unchanged",
+    "whether U-Boot accepts this LZMA stream has not been tested on the device",
+    "whether the kernel accepts zero padding after the archive has not been tested on the device",
+    "how U-Boot chooses and copies slots is not known",
+)
 
 
 class RepackError(Exception):
@@ -271,3 +281,18 @@ def build(o: Opened, records: list[cpio.Record], stream: bytes) -> bytes:
     if not same:
         raise RepackError("the finished slot does not read back as planned")
     return out
+
+
+def manifest(sess, plan, o: Opened, rows: list[dict], packed_size: int, image: bytes) -> dict:
+    """What the finished image is made of. File contents are not included."""
+    return {
+        "manifest_version": 1,
+        "source": {"sha256": sess.sha256, "size": sess.size},
+        "region": plan.region, "plan_id": plan.plan_id, "edits": rows,
+        "noop_archive_identical": True,             # open_slot refuses otherwise
+        "packed_size": packed_size, "packed_room": o.room,
+        "tools": {"pare-firmware-mcp": version("pare-firmware-mcp"),
+                  "python": platform.python_version(), "liblzo2": lzo.version()},
+        "output": {"sha256": _sha(image), "size": len(image)},
+        "not_understood": list(NOT_UNDERSTOOD),
+    }
