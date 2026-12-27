@@ -94,5 +94,5 @@ def test_extract_dispatches_jffs2_regions_to_the_own_reader(tmp_path, monkeypatc
     (r,) = [r for r in out["regions"] if r["name"] == "jffs2"]
     res = json.loads(asyncio.run(tools.extract(out["session"], r["region_id"])))
     assert res["extractor"] == "pare-firmware-mcp own JFFS2 reader"
-    assert {f["path"] for f in res["tree"]} == {n.lstrip("/") for n in FILES}
+    assert {f["path"] for f in res["tree"]} == {r["region_id"] + n for n in FILES}
     assert any("ghost.cfg" in f for f in res["findings"])

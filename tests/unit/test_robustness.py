@@ -54,7 +54,10 @@ def extract(out, name):
 
 
 def paths(res):
-    return [f["path"] for f in res["tree"]]
+    """The listed paths within the region, without the region id they start with."""
+    prefix = res["region_id"] + "/"
+    assert all(f["path"].startswith(prefix) for f in res["tree"])
+    return [f["path"].removeprefix(prefix) for f in res["tree"]]
 
 
 def fs(*nodes, size=0x10000):

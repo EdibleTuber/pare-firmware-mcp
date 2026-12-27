@@ -33,9 +33,9 @@ def test_extract_lzma_region_recovers_the_exact_payload(loaded):
     r = _region(loaded, "lzma-alone")
     res = json.loads(asyncio_run(tools.extract(loaded["session"], r["region_id"])))
     assert res["extractor"].startswith("stdlib-lzma")
-    # tree paths are relative to extracted/{region_id}/:
+    # tree paths start with the region id, as the other tools take them:
     names = {f["path"] for f in res["tree"]}
-    assert "payload.bin" in names
+    assert f"{r['region_id']}/payload.bin" in names
     p = tools.SESSIONS[loaded["session"]].store_dir / "extracted" / r["region_id"] / "payload.bin"
     assert hashlib.sha256(p.read_bytes()).hexdigest() == \
         hashlib.sha256(synth.LZMA_PAYLOAD).hexdigest()

@@ -221,6 +221,9 @@ async def extract(session: str, region_id: str) -> str:
     except (SessionError, extract_mod.ExtractError) as exc:
         return _err(str(exc))
     cap = limits.EXTRACT_TREE_ENTRIES
+    # The record's paths are relative to the region; the other tools take them
+    # with the region id in front.
+    listed = [{**f, "path": f"{region_id}/{f['path']}"} for f in meta["tree"][:cap]]
     found = "".join(
         f". Root filesystem embedded in {e['file']} at 0x{e['offset']:x} ({e['format']}), "
         + (f"{e['entries']} entries, unpacked to {e['path']}" if e["path"]
@@ -229,7 +232,7 @@ async def extract(session: str, region_id: str) -> str:
     return _ok(f"extracted region {region_id}: {meta['file_count']} files, "
                f"{meta['total_bytes']} B, {len(meta['findings'])} findings, "
                f"reused={meta['reused']}{found}",
-               **{**_capped(meta, "findings", limits.DEFAULT_MAX_ENTRIES), "tree": meta["tree"][:cap],
+               **{**_capped(meta, "findings", limits.DEFAULT_MAX_ENTRIES), "tree": listed,
                   "limit_applied": cap, "remaining": max(0, len(meta["tree"]) - cap)})
 
 
@@ -242,12 +245,29 @@ def _inside(base: Path, path: str) -> Path:
     return p
 
 
+def _not_found(what: str, base: Path, path: str, *, files: bool = True,
+               dirs: bool = False) -> SessionError:
+    """A refusal naming the extracted paths that end with the one given. They are
+    only suggested: the same name can exist in more than one region."""
+    parts = tuple(p for p in path.split("/") if p not in ("", "."))
+    close = [str(rel) for p in sorted(base.rglob("*"))
+             if parts and not p.is_symlink() and (files and p.is_file() or dirs and p.is_dir())
+             and (rel := p.relative_to(base)).parts[-len(parts):] == parts]
+    if not close:
+        return SessionError(f"{what} at {path}: call tree without a path to list what "
+                            "was extracted")
+    more = f" ({len(close) - 5} more match)" if len(close) > 5 else ""
+    return SessionError(f"{what} at {path}. Did you mean {' or '.join(close[:5])}?{more}")
+
+
 def _tree_compute(session_id: str, path: str | None, depth: int | None,
                   max_entries: int | None) -> dict:
     base = (_session(session_id).store_dir / "extracted").resolve()
     root = _inside(base, path) if path else base
     if not root.is_dir():
-        raise SessionError(f"nothing extracted at {path or '/'}")
+        if not path or root == base:
+            raise SessionError("nothing extracted at /")
+        raise _not_found("nothing extracted", base, path, files=False, dirs=True)
     cap = max(1, min(max_entries or limits.DEFAULT_MAX_ENTRIES, limits.MAX_ENTRIES))
     maxdepth = max(1, depth or 4)
     entries, total, deeper = [], 0, 0
@@ -279,10 +299,11 @@ def _extracted(session_id: str) -> Path:
     return (_session(session_id).store_dir / "extracted").resolve()
 
 
-def _file(base: Path, path: str) -> Path:
+def _file(base: Path, path: str, *, dirs: bool = False) -> Path:
+    """The file at path, or a refusal. dirs: the caller also takes directories."""
     p = _inside(base, path)
     if not p.is_file():
-        raise SessionError(f"no extracted file at {path}")
+        raise _not_found("no extracted file", base, path, dirs=dirs)
     return p
 
 
@@ -312,7 +333,7 @@ async def grep(session: str, pattern: str, glob: str | None = None,
 async def read_file(session: str, path: str, from_line: int = 1,
                     max_bytes: int | None = None) -> str:
     try:
-        target = _file(_extracted(session), path)
+        target = await asyncio.to_thread(_file, _extracted(session), path)
         d = await asyncio.to_thread(query.read_file, target, from_line, max_bytes)
     except SessionError as exc:
         return _err(str(exc))
@@ -335,7 +356,7 @@ def _hash_compute(session_id: str, path: str | None, max_entries: int | None) ->
         found = query.files(base)
     else:
         target = _inside(base, path)
-        found = query.files(base, target) if target.is_dir() else [_file(base, path)]
+        found = query.files(base, target) if target.is_dir() else [_file(base, path, dirs=True)]
     rows += [query.hash_file(base, p) for p in found[:cap - len(rows)]]
     return {"entries": rows, "limit_applied": cap,
             "remaining": len(regions_found) + len(found) - len(rows)}
