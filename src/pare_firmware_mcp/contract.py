@@ -76,14 +76,19 @@ TOOL_SPECS: list[ToolSpec] = [
              "STATIC (spawns no target; may run a host extractor). Extract ONE "
              "region by region_id: there is no carve-and-see tool (spec §4). "
              "Idempotent: a second call returns the same tree, it does not "
-             "re-run. JFFS2 uses this worker's own reader. Refuses with a "
+             "re-run. JFFS2 uses this worker's own reader. A root "
+             "filesystem embedded in a kernel (a cpio initramfs, plain or packed "
+             "with gzip, bzip2, xz, lzma or lzop) is unpacked with the kernel's "
+             "region: embedded_rootfs gives its path and the boot files it holds. "
+             f"Lists the first {limits.EXTRACT_TREE_ENTRIES} files; use tree for "
+             "the rest. Refuses with a "
              "named error when no extractor exists for the region type, or "
              "when the session scratch quota would be crossed. Read findings: "
              "they name damaged, skipped or uncertain content.",
              _in(session={"type": "string"}, region_id={"type": "string"})),
     ToolSpec("tree", "low",
              "STATIC. List the extracted tree of a session (relative paths, "
-             "kinds, sizes), 4 levels deep unless depth is given; below_depth "
+             "kinds, sizes, link targets), 4 levels deep unless depth is given; below_depth "
              "counts what lies deeper. Bounded: defaults to "
              f"{limits.DEFAULT_MAX_ENTRIES} entries, clamped at "
              f"{limits.MAX_ENTRIES}, with limit_applied and remaining.",

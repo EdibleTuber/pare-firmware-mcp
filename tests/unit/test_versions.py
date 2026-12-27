@@ -58,3 +58,7 @@ def test_a_component_is_reported_once_per_source(tmp_path, monkeypatch):
     rows = json.loads(asyncio_run(tools.versions(out["session"])))["versions"]
     keys = [(r["component"], r["source"]) for r in rows]
     assert len(keys) == len(set(keys))
+def test_prose_about_linux_versions_is_not_a_kernel_version():
+    from pare_firmware_mcp import query
+    text = b"works on any Linux version (version 2.4 or later). Linux version 3.10.14 (root@x)"
+    assert [v["version"] for v in query.fingerprints(text, "x")] == ["3.10.14"]

@@ -220,11 +220,16 @@ async def extract(session: str, region_id: str) -> str:
         meta = await asyncio.to_thread(_extract_compute, session, region_id)
     except (SessionError, extract_mod.ExtractError) as exc:
         return _err(str(exc))
-    cap = limits.DEFAULT_MAX_ENTRIES
+    cap = limits.EXTRACT_TREE_ENTRIES
+    found = "".join(
+        f". Root filesystem embedded in {e['file']} at 0x{e['offset']:x} ({e['format']}), "
+        + (f"{e['entries']} entries, unpacked to {e['path']}" if e["path"]
+           else "NOT unpacked, see findings")
+        for e in meta["embedded_rootfs"][:5])
     return _ok(f"extracted region {region_id}: {meta['file_count']} files, "
                f"{meta['total_bytes']} B, {len(meta['findings'])} findings, "
-               f"reused={meta['reused']}",
-               **{**_capped(meta, "findings", cap), "tree": meta["tree"][:cap],
+               f"reused={meta['reused']}{found}",
+               **{**_capped(meta, "findings", limits.DEFAULT_MAX_ENTRIES), "tree": meta["tree"][:cap],
                   "limit_applied": cap, "remaining": max(0, len(meta["tree"]) - cap)})
 
 
@@ -254,7 +259,8 @@ def _tree_compute(session_id: str, path: str | None, depth: int | None,
         if len(entries) < cap:
             kind = "symlink" if p.is_symlink() else "dir" if p.is_dir() else "file"
             entries.append({"path": str(p.relative_to(base)), "kind": kind,
-                            "size": p.lstat().st_size})
+                            "size": p.lstat().st_size,
+                            **({"link_to": os.readlink(p)} if p.is_symlink() else {})})
     return {"entries": entries, "limit_applied": cap, "remaining": total - len(entries),
             "depth_applied": maxdepth, "below_depth": deeper}
 

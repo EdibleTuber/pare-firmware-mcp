@@ -154,7 +154,7 @@ def strings(data: bytes, *, base_offset: int = 0, min_len: int = 4,
 
 
 VERSION_PATTERNS = [
-    ("kernel", re.compile(rb"Linux version (\S+)")),
+    ("kernel", re.compile(rb"Linux version (\d+\.\d\S*)")),
     ("uboot", re.compile(rb"U-Boot (\d+\.\d+[\w.]*)")),
     ("busybox", re.compile(rb"BusyBox v(\d+[.\d]*)")),
     ("openssl", re.compile(rb"OpenSSL (\d+\.\d+\.\d+[a-z]?)")),
