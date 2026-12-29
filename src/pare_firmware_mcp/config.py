@@ -2,8 +2,8 @@
 
 This is a stdio worker: workers.yaml `env` is the operator's channel for stdio
 workers (pare-hardware-mcp/config.py documents the networked-worker exception;
-this worker is stdio per spec Decision P1). Two knobs only: where scratch
-lives and how big it may get. The artifact root arrives in Phase 4 (Plan 2).
+this worker is stdio per spec Decision P1). Three knobs: where scratch lives,
+how big it may get, and where finished images go.
 """
 from __future__ import annotations
 
@@ -24,6 +24,9 @@ class Config:
     # bytes held; extract() refuses with QuotaExceeded once an
     # extraction passes the cap, and keeps nothing of it.
     store_max_bytes: int
+    # PARE_FW_ARTIFACT_ROOT: where candidate writes. No default: it must be the
+    # artifact_root of this worker's workers.yaml entry.
+    artifact_root: str | None = None
 
 
 def load_config() -> Config:
@@ -38,4 +41,5 @@ def load_config() -> Config:
             raise ValueError(f"PARE_FW_STORE_MAX_BYTES={raw!r} is not an integer") from None
         if quota <= 0:
             raise ValueError(f"PARE_FW_STORE_MAX_BYTES={raw!r} must be positive")
-    return Config(store_root=Path(root), store_max_bytes=quota)
+    return Config(store_root=Path(root), store_max_bytes=quota,
+                  artifact_root=os.environ.get("PARE_FW_ARTIFACT_ROOT") or None)

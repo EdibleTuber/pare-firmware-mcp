@@ -15,14 +15,21 @@ import os
 from dataclasses import asdict
 from pathlib import Path
 
+from pare_worker_kit import (
+    ArtifactPathError, ArtifactWriteError, artifact_path, open_artifact,
+)
+
 from pare_firmware_mcp import extract as extract_mod
-from pare_firmware_mcp import layout, limits, probe, query, scan
+from pare_firmware_mcp import layout, limits, plans, probe, query, repack, scan
 from pare_firmware_mcp.carve import CarveMap, RegionOutOfRange
+from pare_firmware_mcp.config import load_config
+from pare_firmware_mcp.formats import lzo
 from pare_firmware_mcp.session import (
     ImageSession, SessionError, SessionStore, read_json, write_json,
 )
 
 STORE = SessionStore.from_config()
+ARTIFACT_ROOT = load_config().artifact_root
 SESSIONS: dict[str, ImageSession] = {}
 CACHE_NAME = "carve.json"
 LAYOUT_NAME = "layout.json"
@@ -151,6 +158,13 @@ def _session(session_id: str) -> ImageSession:
     return SESSIONS[session_id]
 
 
+def _lzo_info() -> probe.ToolInfo:
+    try:
+        return probe.ToolInfo("liblzo2", lzo.LIBRARY, lzo.version(), None)
+    except lzo.LzoUnavailable as exc:
+        return probe.ToolInfo("liblzo2", None, None, str(exc))
+
+
 def _status_compute(session_id: str) -> dict:
     sess = _session(session_id)
     d = _cached_map(sess)
@@ -166,7 +180,8 @@ def _status_compute(session_id: str) -> dict:
                        "extractor_version": m["extractor_version"],
                        "total_bytes": m["total_bytes"], "path": m["region_id"]}
                       for m in records],
-        "capabilities": [vars(t) for t in probe.probe()]}, "extracted", cap)
+        "artifact_root": ARTIFACT_ROOT,
+        "capabilities": [vars(t) for t in [*probe.probe(), _lzo_info()]]}, "extracted", cap)
 
 
 async def status(session: str) -> str:
@@ -455,3 +470,104 @@ async def versions(session: str) -> str:
         return _err(str(exc))
     return _ok(f"{len(d['versions'])} version strings in {d['regions_searched']} regions "
                f"and {d['files_searched']} extracted files", **d)
+
+
+def _slot_window(sess: ImageSession, region_id: str) -> tuple[dict, bytes]:
+    """The partition and its bytes. A slot's end is only known from the
+    device's own partition table, so other regions are refused."""
+    region = _region(sess, region_id)
+    if region["kind"] != "partition":
+        parts = [r for r in _map(sess)["regions"] if r["kind"] == "partition"]
+        if not parts:
+            raise SessionError("no partitions are known for this image: call load again with "
+                               "layout_path, a console log holding the partition table")
+        around = [r for r in parts if r["offset"] <= region["offset"]
+                  and region["offset"] + region["size"] <= r["offset"] + r["size"]]
+        hint = ""
+        if around:
+            p = min(around, key=lambda r: r["size"])
+            hint = f": use {p['name']} ({p['region_id']}), which holds it"
+        raise SessionError(f"region {region_id} is not a partition{hint}")
+    return region, sess.read_image()[region["offset"]:region["offset"] + region["size"]]
+
+
+def _plan_compute(session_id: str, region_id: str, raw: list[dict]) -> dict:
+    if not raw:
+        raise SessionError("give at least one edit")
+    sess = _session(session_id)
+    region, window = _slot_window(sess, region_id)
+    end = region["offset"] + region["size"]
+    edits = repack.read_edits(raw, {
+        r["region_id"] for r in _map(sess)["regions"]
+        if region["offset"] <= r["offset"] and r["offset"] + r["size"] <= end})
+    opened = repack.open_slot(window)
+    records, rows = repack.apply(opened.records, edits)
+    stream, unpacked = repack.pack_archive(opened, records)
+    over = max(0, len(stream) - opened.room)
+    report = {"fits": not over, "over_by": over, "packed_size": len(stream),
+              "packed_room": opened.room, "unpacked_change": unpacked - opened.raw_size,
+              "edits": rows}
+    saved = None if over else plans.save(sess, region, edits, report, STORE.max_bytes)
+    return {"plan_id": saved and saved.plan_id, **report}
+
+
+async def plan(session: str, region_id: str, edits: list[dict]) -> str:
+    try:
+        d = await asyncio.to_thread(_plan_compute, session, region_id, edits)
+    except (SessionError, repack.RepackError) as exc:
+        return _err(str(exc))
+    if not d["fits"]:
+        return _ok(f"does NOT fit: over by {d['over_by']} B packed. Nothing was saved. Remove "
+                   "files or make them smaller", **d)
+    return _ok(f"plan {d['plan_id']}: {len(d['edits'])} edits, {d['packed_size']} of "
+               f"{d['packed_room']} B packed. No image was built", **d)
+
+
+def _candidate_compute(session_id: str, plan_id: str, name: str, slug: str | None,
+                       drive_id: str | None) -> dict:
+    if ARTIFACT_ROOT is None:
+        raise SessionError("no artifact root on this worker: set PARE_FW_ARTIFACT_ROOT in its "
+                           "environment, and artifact_root in workers.yaml")
+    if not slug or not drive_id:
+        raise SessionError("the daemon did not inject the reserved artifact arguments (slug, "
+                           "expected drive id): this worker was reached without artifact wiring")
+    sess = _session(session_id)
+    todo = plans.load(sess, plan_id)
+    # The kit refuses a taken name too, but only after the build, and it leaves
+    # the file it was writing behind.
+    for taken in (name, f"{name}.manifest.json"):
+        if os.path.lexists(artifact_path(ARTIFACT_ROOT, slug, taken)):
+            raise SessionError(f"an artifact named {taken} already exists and is unchanged: "
+                               "choose another name")
+    start = todo.region["offset"]
+    opened = repack.open_slot(sess.read_image()[start:start + todo.region["size"]])
+    records, rows = repack.apply(opened.records, todo.edits)
+    stream, _ = repack.pack_archive(opened, records)
+    image = repack.build(opened, records, stream)
+    about = json.dumps(repack.manifest(sess, todo, opened, rows, len(stream), image),
+                       indent=2).encode()
+
+    def write(as_name: str, data: bytes, media_type: str) -> dict:
+        with open_artifact(ARTIFACT_ROOT, slug, as_name, media_type=media_type,
+                           expect_drive_id=drive_id, expected_size=len(data)) as art:
+            art.write(data)
+        return art.descriptor
+
+    # The manifest goes first, so there is never an image without one.
+    write(f"{name}.manifest.json", about, "application/json")
+    try:
+        return write(name, image, "application/octet-stream")
+    except (ArtifactWriteError, ArtifactPathError) as exc:
+        raise SessionError(f"{exc}. {name}.manifest.json was written but the image was not: "
+                           "call candidate again with another name") from exc
+
+
+async def candidate(session: str, plan_id: str, name: str, project_slug: str | None = None,
+                    expected_drive_id: str | None = None) -> str:
+    try:
+        d = await asyncio.to_thread(_candidate_compute, session, plan_id, name, project_slug,
+                                    expected_drive_id)
+    except (SessionError, repack.RepackError, ArtifactWriteError, ArtifactPathError) as exc:
+        return _err(str(exc))
+    return _ok(f"built {name}, not tested on a device. Read {name}.manifest.json beside it "
+               "before flashing", **d)

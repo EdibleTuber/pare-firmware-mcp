@@ -29,3 +29,10 @@ def test_bad_quota_is_named(monkeypatch, tmp_path):
         assert "PARE_FW_STORE_MAX_BYTES" in str(e)
     else:
         raise AssertionError("bad quota must raise naming the variable")
+
+
+def test_artifact_root_is_unset_by_default_and_read_from_the_environment(monkeypatch):
+    monkeypatch.delenv("PARE_FW_ARTIFACT_ROOT", raising=False)
+    assert load_config().artifact_root is None
+    monkeypatch.setenv("PARE_FW_ARTIFACT_ROOT", "/srv/made-up")
+    assert load_config().artifact_root == "/srv/made-up"

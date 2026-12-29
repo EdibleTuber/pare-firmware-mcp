@@ -8,6 +8,9 @@ the Linux kernel's lib/decompress_unlzo.c and Documentation/lzo.txt.
 from __future__ import annotations
 
 import struct, zlib
+from concurrent.futures import ThreadPoolExecutor
+
+from pare_firmware_mcp.formats import lzo
 
 MAGIC = b"\x89LZO\x00\r\n\x1a\n"
 MAX_BLOCK = 64 << 20                    # lzop's own upper limit
@@ -169,3 +172,29 @@ def decompress(data, offset: int, budget: int, stop_after: int | None = None) ->
     else:
         p += 4                                          # the zero that ends the stream
     return bytes(out), p
+
+
+def pack(raw: bytes, like: bytes) -> bytes:
+    """raw as an lzop stream with the header, block size and checksum kinds of
+    the stream `like`. Blocks are packed as `lzop -9` packs them."""
+    flags, first = _header(like, 0)
+    size = _u32(like, first)
+    if not 0 < size <= MAX_BLOCK:
+        raise LzoError("lzop block sizes are not valid")
+
+    def sums(data: bytes, adler: int, crc: int) -> bytes:
+        return b"".join(struct.pack(">I", check(data)) for f, check in
+                        ((adler, zlib.adler32), (crc, zlib.crc32)) if flags & f)
+
+    blocks = [raw[i:i + size] for i in range(0, len(raw), size)]
+    with ThreadPoolExecutor(4) as pool:
+        packed = list(pool.map(lambda b: lzo.compress_block(b), blocks))
+    out = bytearray(like[:first])
+    for block, small in zip(blocks, packed):
+        stored = len(small) >= len(block)
+        body = block if stored else small
+        out += struct.pack(">II", len(block), len(body)) + sums(block, _ADLER32_D, _CRC32_D)
+        if not stored:
+            out += sums(small, _ADLER32_C, _CRC32_C)
+        out += body
+    return bytes(out + bytes(4))
